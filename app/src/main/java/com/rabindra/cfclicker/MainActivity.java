@@ -174,8 +174,10 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!KeepAliveService.isManuallyStopped(this) && !KeepAliveService.isRunning()) {
-            KeepAliveService.startAndProtect(this);
+        if (!KeepAliveService.isManuallyStopped(this)) {
+            if (!KeepAliveService.isRunning() || !KeepAliveService.isRootProtected()) {
+                KeepAliveService.startAndProtect(this);
+            }
         }
         KeepAliveService.refreshOverlay(this);
         refreshHandler.post(refreshRunnable);
