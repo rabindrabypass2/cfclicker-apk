@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#121212"
+    android:gravity="center"
+    android:orientation="vertical"
+    android:padding="24dp">
+
+    <TextView
+        android:id="@+id/tv_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="CF Auto Clicker"
+        android:textColor="#FFFFFF"
+        android:textSize="26sp"
+        android:textStyle="bold"
+        android:layout_marginBottom="8dp"/>
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Cloudflare Turnstile Auto-Solver"
+        android:textColor="#888888"
+        android:textSize="13sp"
+        android:layout_marginBottom="40dp"/>
+
+    <!-- Status Card -->
+    <LinearLayout
+        android:id="@+id/card_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#1E1E1E"
+        android:padding="20dp"
+        android:orientation="vertical"
+        android:layout_marginBottom="24dp">
+
+        <TextView
+            android:id="@+id/tv_service_status"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="● Service: OFF"
+            android:textColor="#FF5252"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:layout_marginBottom="10dp"/>
+
+        <TextView
+            android:id="@+id/tv_last_action"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Waiting for CF Turnstile..."
+            android:textColor="#AAAAAA"
+            android:textSize="13sp"/>
+
+        <TextView
+            android:id="@+id/tv_tap_count"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Taps: 0"
+            android:textColor="#666666"
+            android:textSize="12sp"
+            android:layout_marginTop="6dp"/>
+    </LinearLayout>
+
+    <!-- Enable Button -->
+    <Button
+        android:id="@+id/btn_enable"
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:text="Enable Accessibility Service"
+        android:textColor="#FFFFFF"
+        android:textSize="15sp"
+        android:backgroundTint="#1565C0"
+        android:layout_marginBottom="12dp"/>
+
+    <!-- Reset Count Button -->
+    <Button
+        android:id="@+id/btn_reset"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:text="Reset Count"
+        android:textColor="#AAAAAA"
+        android:textSize="13sp"
+        android:backgroundTint="#2A2A2A"/>
+
+    <!-- Instructions -->
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="1. Enable the service above\n2. Open any app/browser with CF Turnstile\n3. App auto-detects and taps the checkbox\n4. Works across ALL apps"
+        android:textColor="#666666"
+        android:textSize="12sp"
+        android:lineSpacingExtra="4dp"
+        android:layout_marginTop="32dp"
+        android:gravity="center"/>
+
+</LinearLayout>
