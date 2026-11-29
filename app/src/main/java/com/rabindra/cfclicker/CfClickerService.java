@@ -57,7 +57,7 @@ public class CfClickerService extends AccessibilityService {
     private static final String KEY_FLOATING = "show_floating_bar";
     private static final Random RANDOM = new Random();
 
-    private enum State { ARMED, PENDING_TAP, TAPPED }
+    private enum State { ARMED, PENDING_TAP, TAPPED, PENDING_CONTINUE }
 
     private static volatile CfClickerService instance;
     private static volatile int tapCount = 0;
@@ -77,6 +77,8 @@ public class CfClickerService extends AccessibilityService {
     private volatile long lastTapTime = 0;
     private volatile long lastEventScanAt = 0;
     private volatile long firstNonCfSeenAt = 0;
+    private volatile long successSeenAt = 0;
+    private volatile int continueTapAttempts = 0;
     private volatile String tappedHost = "";
     private volatile String tappedRayId = "";
     private volatile boolean hadExactDomAtTap = false;
@@ -87,6 +89,7 @@ public class CfClickerService extends AccessibilityService {
     private volatile int pendingGen = 0;
     private Runnable pendingTapRunnable = null;
     private Runnable nonCfRearmRunnable = null;
+    private Runnable pendingContinueRunnable = null;
 
     private HardwareTap hwTap;
     private volatile boolean hwReady = false;
@@ -239,7 +242,7 @@ public class CfClickerService extends AccessibilityService {
         if (svc == null) return "OFF";
         if (svc.offlineOrRotating) return "WAIT";
         if (svc.state == State.PENDING_TAP) return "TAP";
-        if (svc.state == State.TAPPED) return "TAPPED";
+        if (svc.state == State.TAPPED || svc.state == State.PENDING_CONTINUE) return "TAPPED";
         return "ARMED";
     }
 
@@ -331,6 +334,7 @@ public class CfClickerService extends AccessibilityService {
     private void resetStateToArmed(String label) {
         cancelPendingTap();
         cancelNonCfWatch();
+        cancelPendingContinue();
         state = State.ARMED;
         tappedHost = "";
         tappedRayId = "";
@@ -338,6 +342,8 @@ public class CfClickerService extends AccessibilityService {
         sawVerifyingAfterTap = false;
         sawBoxGoneAfterTap = false;
         firstNonCfSeenAt = 0;
+        successSeenAt = 0;
+        continueTapAttempts = 0;
         stateLabel = label;
         updateFloatingPill();
     }
@@ -357,6 +363,13 @@ public class CfClickerService extends AccessibilityService {
         if (nonCfRearmRunnable != null) {
             mainHandler.removeCallbacks(nonCfRearmRunnable);
             nonCfRearmRunnable = null;
+        }
+    }
+
+    private void cancelPendingContinue() {
+        if (pendingContinueRunnable != null) {
+            mainHandler.removeCallbacks(pendingContinueRunnable);
+            pendingContinueRunnable = null;
         }
     }
 
@@ -455,6 +468,39 @@ public class CfClickerService extends AccessibilityService {
                     sawBoxGoneAfterTap = true;
                 }
 
+                // ── Success! → auto-click CONTINUE ──────────────────────────
+                if (res.isSuccessNow && res.continueRect != null && continueTapAttempts < 3) {
+                    if (successSeenAt == 0) successSeenAt = now;
+                    long sinceSuccess = now - successSeenAt;
+                    // Wait 350ms for button to fully render/enable, then tap
+                    if (sinceSuccess >= 350 && now - lastTapTime >= 400) {
+                        cancelPendingContinue();
+                        state = State.PENDING_CONTINUE;
+                        continueTapAttempts++;
+                        final int cx = res.continueRect.centerX();
+                        final int cy = res.continueRect.centerY();
+                        final int att = continueTapAttempts;
+                        stateLabel = "Success! Tapping CONTINUE...";
+                        updateFloatingPill();
+                        pendingContinueRunnable = () -> {
+                            pendingContinueRunnable = null;
+                            if (state != State.PENDING_CONTINUE) return;
+                            state = State.TAPPED;
+                            setLastAction("Continue tap [att=" + att + "] (" + cx + "," + cy + ")");
+                            if (useRootHardwareTap && hwReady) {
+                                new Thread(() -> hwTap.tap(cx, cy), "ContTap").start();
+                                showRing(cx, cy);
+                            } else {
+                                dispatchA11yGesture(cx, cy, "continue", tapCount, true);
+                            }
+                            stateLabel = "CONTINUE tapped — waiting";
+                            updateFloatingPill();
+                        };
+                        mainHandler.postDelayed(pendingContinueRunnable, 180);
+                        return;
+                    }
+                }
+
                 if (res.hasCfChallenge && !res.isVerifyingNow) {
                     // Case A: Host changed (e.g. liteshort.com -> gadinow.in)
                     if (!res.cfHost.isEmpty() && !tappedHost.isEmpty()
@@ -494,12 +540,16 @@ public class CfClickerService extends AccessibilityService {
                 }
             }
         }
+
+        if (state == State.PENDING_CONTINUE) {
+            // Stay in this state until pendingContinueRunnable fires; nothing to do here
+        }
     }
 
     private void scheduleNonCfRearmCheck() {
         cancelNonCfWatch();
         nonCfRearmRunnable = () -> {
-            if (paused || state != State.TAPPED) return;
+            if (paused || (state != State.TAPPED && state != State.PENDING_CONTINUE)) return;
             ScanResult check = scanActiveWindows();
             if (check != null && !check.hasCfChallenge && !check.isVerifyingNow && check.nodeCount >= 3) {
                 if (firstNonCfSeenAt > 0 && SystemClock.elapsedRealtime() - firstNonCfSeenAt >= NON_CF_CLEAR_MS - 60) {
@@ -553,6 +603,7 @@ public class CfClickerService extends AccessibilityService {
         int nodeCount;
         boolean hasCfChallenge;
         boolean isVerifyingNow;
+        boolean isSuccessNow;
         boolean isRotatingIp;
         String cfHost = "";
         String rayId = "";
@@ -564,6 +615,7 @@ public class CfClickerService extends AccessibilityService {
         Rect anchorParagraphRect = null;
         Rect headingRect = null;
         Rect rayIdRect = null;
+        Rect continueRect = null;
         final List<Rect> allCheckboxes = new ArrayList<>();
         final List<Rect> midWidgetCandidates = new ArrayList<>();
     }
@@ -765,9 +817,29 @@ public class CfClickerService extends AccessibilityService {
 
                     // Detecting active verifying spinner or completed state
                     if (txtL.equals("verifying") || txtL.startsWith("verifying.") || txtL.startsWith("verifying\u2026")
-                            || descL.equals("verifying") || descL.startsWith("verifying.") || descL.startsWith("verifying\u2026")
-                            || txtL.equals("success!") || descL.equals("success!")) {
+                            || descL.equals("verifying") || descL.startsWith("verifying.") || descL.startsWith("verifying\u2026")) {
                         res.isVerifyingNow = true;
+                    }
+                    if (txtL.equals("success!") || descL.equals("success!")) {
+                        res.isSuccessNow = true;
+                        res.isVerifyingNow = true; // keep hasCfChallenge logic intact
+                    }
+
+                    // CONTINUE button scan: looks for visible button with "continue" text
+                    // in the lower half of screen, below Turnstile widget
+                    if (res.continueRect == null
+                            && r.top > sh * 0.28f && r.bottom < sh * 0.88f
+                            && r.width() > 140 * d && r.height() > 28 * d && r.height() < 90 * d) {
+                        boolean isContinueTxt = txtL.equals("continue")
+                                || (txtL.startsWith("continue") && txtL.length() <= 20)
+                                || descL.equals("continue")
+                                || (descL.startsWith("continue") && descL.length() <= 20);
+                        boolean isClickableBtn = n.isClickable()
+                                || cls.contains("Button")
+                                || cls.contains("TextView");
+                        if (isContinueTxt && isClickableBtn) {
+                            res.continueRect = new Rect(r);
+                        }
                     }
 
                     // Privacy / Help link inside Turnstile widget (above footer)
@@ -920,6 +992,9 @@ public class CfClickerService extends AccessibilityService {
         sawVerifyingAfterTap = false;
         sawBoxGoneAfterTap = false;
         firstNonCfSeenAt = 0;
+        successSeenAt = 0;
+        continueTapAttempts = 0;
+        cancelPendingContinue();
         tapCount++;
 
         final int thisNum = tapCount;
