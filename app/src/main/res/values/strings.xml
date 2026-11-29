@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">CF Auto Clicker</string>
+    <string name="service_label">CF Auto Clicker</string>
+    <string name="service_description">Automatically taps the Cloudflare Turnstile \'Verify you are human\' checkbox on any page</string>
+</resources>
