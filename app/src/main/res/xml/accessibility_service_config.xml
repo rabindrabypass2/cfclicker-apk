@@ -6,4 +6,4 @@
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:description="@string/service_description"
-    android:notificationTimeout="120" />
+    android:notificationTimeout="50" />
