@@ -22,12 +22,14 @@ public class MainActivity extends AppCompatActivity {
 
     private TextView tvServiceStatus;
     private TextView tvKeepAliveStatus;
+    private TextView tvDiagLog;
     private TextView tvState;
     private TextView tvLastAction;
     private TextView tvTapCount;
     private Button btnEnable;
     private Button btnBattery;
     private Button btnOverlay;
+    private Button btnAppSettings;
     private Button btnPause;
     private Button btnRearm;
     private Button btnReset;
@@ -52,12 +54,14 @@ public class MainActivity extends AppCompatActivity {
 
         tvServiceStatus   = findViewById(R.id.tv_service_status);
         tvKeepAliveStatus = findViewById(R.id.tv_keepalive_status);
+        tvDiagLog         = findViewById(R.id.tv_diag_log);
         tvState           = findViewById(R.id.tv_state);
         tvLastAction      = findViewById(R.id.tv_last_action);
         tvTapCount        = findViewById(R.id.tv_tap_count);
         btnEnable         = findViewById(R.id.btn_enable);
         btnBattery        = findViewById(R.id.btn_battery);
         btnOverlay        = findViewById(R.id.btn_overlay);
+        btnAppSettings    = findViewById(R.id.btn_app_settings);
         btnPause          = findViewById(R.id.btn_pause);
         btnRearm          = findViewById(R.id.btn_rearm);
         btnReset          = findViewById(R.id.btn_reset);
@@ -84,6 +88,7 @@ public class MainActivity extends AppCompatActivity {
 
         btnBattery.setOnClickListener(v -> requestUnrestrictedBattery());
         btnOverlay.setOnClickListener(v -> requestOverlayPermission());
+        btnAppSettings.setOnClickListener(v -> openAppDetailsSettings());
 
         btnPause.setOnClickListener(v -> {
             if (!KeepAliveService.isRunning()) {
@@ -136,6 +141,15 @@ public class MainActivity extends AppCompatActivity {
         }
         try {
             startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Exception ignored) {}
+    }
+
+    private void openAppDetailsSettings() {
+        Toast.makeText(this, "Set Battery -> Unrestricted & enable Autostart", Toast.LENGTH_LONG).show();
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
         } catch (Exception ignored) {}
     }
 
@@ -215,6 +229,9 @@ public class MainActivity extends AppCompatActivity {
             tvKeepAliveStatus.setText("KeepAlive: Starting...");
             tvKeepAliveStatus.setTextColor(0xFFFFB300);
         }
+
+        String diag = KeepAliveService.getLastWatchdogDiag(this);
+        tvDiagLog.setText(diag.isEmpty() ? "Watchdog log: none yet" : ("WD: " + diag));
 
         if (isBatteryUnrestricted()) {
             btnBattery.setText("Battery OK ✓");
