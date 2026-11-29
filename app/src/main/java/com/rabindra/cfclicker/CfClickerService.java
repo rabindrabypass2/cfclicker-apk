@@ -61,7 +61,7 @@ public class CfClickerService extends AccessibilityService {
     private static final long TAP_COOLDOWN_MS = 4000; // min 4s between taps
 
     // HardwareTouch (root) — optional, same as Lite app
-    private HardwareTap hwTap = new HardwareTap();
+    private HardwareTap hwTap;
     private volatile boolean hwReady = false;
 
     // ───────────────────────── Lifecycle ─────────────────────────
@@ -71,6 +71,7 @@ public class CfClickerService extends AccessibilityService {
         super.onServiceConnected();
         instance = this;
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        hwTap = new HardwareTap(this);
         // Try to discover hardware touch device in background
         new Thread(() -> { hwReady = hwTap.discoverIfNeeded(); }).start();
         setLastAction("Service connected. Monitoring...");
@@ -394,12 +395,18 @@ public class CfClickerService extends AccessibilityService {
             eventPath=dev; minX=mnx; maxX=mxx; minY=mny; maxY=mxy; maxMaj=mm; maxPres=mp; hasSlot=s; hasTrack=t; hasBtn=b;
         }
 
+        android.content.Context ctx;
+
+        HardwareTap(android.content.Context c) { this.ctx = c; }
+        HardwareTap() { this.ctx = null; }
+
         boolean tap(int sx, int sy) {
             if (eventPath == null) return false;
             try {
                 android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
-                android.view.WindowManager wm = (android.view.WindowManager)
-                    android.app.ActivityThread.currentApplication().getSystemService(android.content.Context.WINDOW_SERVICE);
+                android.view.WindowManager wm = ctx != null
+                    ? (android.view.WindowManager) ctx.getSystemService(android.content.Context.WINDOW_SERVICE)
+                    : null;
                 if (wm != null) wm.getDefaultDisplay().getRealMetrics(dm);
                 int dw = dm.widthPixels, dh = dm.heightPixels;
                 if (dw <= 0 || dh <= 0) return false;
