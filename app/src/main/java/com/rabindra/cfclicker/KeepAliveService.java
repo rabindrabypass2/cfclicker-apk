@@ -104,6 +104,23 @@ public class KeepAliveService extends Service {
     public static String getWatchdogPid() { return watchdogPid; }
     public static boolean isAppOverlayActive() { return appPill.isHostedAsAppOverlay(); }
 
+    public static String getLastWatchdogDiag(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            File f = new File(ctx.getFilesDir(), "wd_log");
+            if (!f.exists()) return "";
+            try (BufferedReader br = new BufferedReader(new java.io.FileReader(f))) {
+                String last = "", line;
+                while ((line = br.readLine()) != null) {
+                    if (!line.trim().isEmpty()) last = line.trim();
+                }
+                return last;
+            }
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     public static boolean canDrawAppOverlay(Context ctx) {
         if (ctx == null) return false;
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(ctx);
@@ -309,6 +326,7 @@ public class KeepAliveService extends Service {
                 final String shortComp = pkg + "/." + CfClickerService.class.getSimpleName();
                 final String svcComp = pkg + "/" + KeepAliveService.class.getName();
                 final String hbPath = new File(ctx.getFilesDir(), "hb").getAbsolutePath();
+                final String wdLogPath = new File(ctx.getFilesDir(), "wd_log").getAbsolutePath();
                 final int myPid = android.os.Process.myPid();
 
                 String idOut = runSuScript("id\n");
@@ -319,14 +337,43 @@ public class KeepAliveService extends Service {
 
                 String watchdogScript =
                         "#!/system/bin/sh\n" +
+                        "trap '' HUP\n" +
                         "echo $$ > " + PID_FILE + "\n" +
                         "PKG='" + pkg + "'\n" +
                         "COMP='" + comp + "'\n" +
                         "SCOMP='" + shortComp + "'\n" +
                         "SVC='" + svcComp + "'\n" +
                         "HB_FILE='" + hbPath + "'\n" +
+                        "WD_LOG='" + wdLogPath + "'\n" +
+                        "REVIVES=0\n" +
+                        "log_wd() {\n" +
+                        "  TS=$(date '+%H:%M:%S' 2>/dev/null || echo 'ok')\n" +
+                        "  echo \"[$TS] $1\" >> \"$WD_LOG\" 2>/dev/null\n" +
+                        "  tail -n 20 \"$WD_LOG\" > \"${WD_LOG}.tmp\" 2>/dev/null && mv \"${WD_LOG}.tmp\" \"$WD_LOG\" 2>/dev/null\n" +
+                        "  chmod 644 \"$WD_LOG\" 2>/dev/null\n" +
+                        "}\n" +
+                        "# Escape app cgroup so Android Process.killProcessGroup() / cgroup.kill cannot kill watchdog\n" +
+                        "CG_OUT='none'\n" +
+                        "if [ -w /sys/fs/cgroup/cgroup.procs ]; then\n" +
+                        "  echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null && CG_OUT='root_cg'\n" +
+                        "fi\n" +
+                        "for cg in /dev/cpuctl/cgroup.procs /dev/cpuset/cgroup.procs /dev/blkio/cgroup.procs /dev/memcg/cgroup.procs /sys/fs/cgroup/*/cgroup.procs; do\n" +
+                        "  [ -w \"$cg\" ] || continue\n" +
+                        "  case \"$cg\" in *uid_*) continue ;; esac\n" +
+                        "  echo $$ > \"$cg\" 2>/dev/null && [ \"$CG_OUT\" = \"none\" ] && CG_OUT=\"$cg\"\n" +
+                        "done\n" +
+                        "log_wd \"Started PID=$$ cg=$CG_OUT\"\n" +
                         "strip_comp() {\n" +
                         "  printf '%s' \"$1\" | sed \"s|:$COMP||g; s|$COMP:||g; s|$COMP||g; s|:$SCOMP||g; s|$SCOMP:||g; s|$SCOMP||g\"\n" +
+                        "}\n" +
+                        "apply_ops() {\n" +
+                        "  cmd deviceidle whitelist +\"$PKG\" >/dev/null 2>&1\n" +
+                        "  am set-standby-bucket \"$PKG\" active >/dev/null 2>&1\n" +
+                        "  cmd appops set \"$PKG\" ACCESS_RESTRICTED_SETTINGS allow >/dev/null 2>&1\n" +
+                        "  cmd appops set \"$PKG\" RUN_IN_BACKGROUND allow >/dev/null 2>&1\n" +
+                        "  cmd appops set \"$PKG\" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1\n" +
+                        "  cmd appops set \"$PKG\" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1\n" +
+                        "  cmd appops set \"$PKG\" WAKE_LOCK allow >/dev/null 2>&1\n" +
                         "}\n" +
                         "rebind_a11y() {\n" +
                         "  CUR=$(settings get secure enabled_accessibility_services)\n" +
@@ -352,12 +399,16 @@ public class KeepAliveService extends Service {
                         "  settings put secure accessibility_enabled 1\n" +
                         "}\n" +
                         "while [ -f " + FLAG_FILE + " ]; do\n" +
-                        "  sleep 6\n" +
+                        "  sleep 4\n" +
                         "  [ -f " + FLAG_FILE + " ] || break\n" +
                         "  P=$(pidof \"$PKG\" 2>/dev/null)\n" +
                         "  if [ -z \"$P\" ]; then\n" +
-                        "    rebind_a11y\n" +
+                        "    REVIVES=$((REVIVES + 1))\n" +
+                        "    apply_ops\n" +
                         "    am start-foreground-service -n \"$SVC\" >/dev/null 2>&1 || am startservice -n \"$SVC\" >/dev/null 2>&1\n" +
+                        "    sleep 0.7\n" +
+                        "    rebind_a11y\n" +
+                        "    log_wd \"Revived killed proc #$REVIVES\"\n" +
                         "  else\n" +
                         "    for x in $P; do echo -900 > /proc/$x/oom_score_adj 2>/dev/null; done\n" +
                         "    ensure_a11y_listed\n" +
@@ -365,11 +416,15 @@ public class KeepAliveService extends Service {
                         "    HB=$(cat \"$HB_FILE\" 2>/dev/null || echo 0)\n" +
                         "    if [ \"$NOW\" -gt 0 ] 2>/dev/null && [ \"$HB\" -gt 0 ] 2>/dev/null; then\n" +
                         "      DIFF=$((NOW - HB))\n" +
-                        "      if [ \"$DIFF\" -gt 18 ]; then\n" +
+                        "      if [ \"$DIFF\" -gt 16 ]; then\n" +
                         "        if dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then\n" +
-                        "          rebind_a11y\n" +
+                        "          REVIVES=$((REVIVES + 1))\n" +
+                        "          apply_ops\n" +
                         "          am start-foreground-service -n \"$SVC\" >/dev/null 2>&1 || am startservice -n \"$SVC\" >/dev/null 2>&1\n" +
+                        "          sleep 0.5\n" +
+                        "          rebind_a11y\n" +
                         "          echo \"$NOW\" > \"$HB_FILE\" 2>/dev/null\n" +
+                        "          log_wd \"Rebound stale (${DIFF}s) #$REVIVES\"\n" +
                         "        fi\n" +
                         "      fi\n" +
                         "    fi\n" +
