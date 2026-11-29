@@ -4,10 +4,12 @@ import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.widget.Button;
 import android.widget.TextView;
@@ -16,19 +18,19 @@ import android.widget.Toast;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.SwitchCompat;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-
 public class MainActivity extends AppCompatActivity {
 
     private TextView tvServiceStatus;
+    private TextView tvKeepAliveStatus;
     private TextView tvState;
     private TextView tvLastAction;
     private TextView tvTapCount;
     private Button btnEnable;
+    private Button btnBattery;
     private Button btnPause;
     private Button btnRearm;
     private Button btnReset;
+    private Button btnStopAll;
     private SwitchCompat swFloating;
     private SwitchCompat swRootTap;
 
@@ -47,16 +49,19 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
         CfClickerService.loadPrefs(this);
 
-        tvServiceStatus = findViewById(R.id.tv_service_status);
-        tvState         = findViewById(R.id.tv_state);
-        tvLastAction    = findViewById(R.id.tv_last_action);
-        tvTapCount      = findViewById(R.id.tv_tap_count);
-        btnEnable       = findViewById(R.id.btn_enable);
-        btnPause        = findViewById(R.id.btn_pause);
-        btnRearm        = findViewById(R.id.btn_rearm);
-        btnReset        = findViewById(R.id.btn_reset);
-        swFloating      = findViewById(R.id.sw_floating);
-        swRootTap       = findViewById(R.id.sw_root_tap);
+        tvServiceStatus   = findViewById(R.id.tv_service_status);
+        tvKeepAliveStatus = findViewById(R.id.tv_keepalive_status);
+        tvState           = findViewById(R.id.tv_state);
+        tvLastAction      = findViewById(R.id.tv_last_action);
+        tvTapCount        = findViewById(R.id.tv_tap_count);
+        btnEnable         = findViewById(R.id.btn_enable);
+        btnBattery        = findViewById(R.id.btn_battery);
+        btnPause          = findViewById(R.id.btn_pause);
+        btnRearm          = findViewById(R.id.btn_rearm);
+        btnReset          = findViewById(R.id.btn_reset);
+        btnStopAll        = findViewById(R.id.btn_stop_all);
+        swFloating        = findViewById(R.id.sw_floating);
+        swRootTap         = findViewById(R.id.sw_root_tap);
 
         swFloating.setChecked(CfClickerService.isShowFloatingBar());
         swRootTap.setChecked(CfClickerService.isUseRootHardwareTap());
@@ -68,19 +73,27 @@ public class MainActivity extends AppCompatActivity {
                 CfClickerService.setUseRootHardwareTap(this, isChecked));
 
         btnEnable.setOnClickListener(v -> {
-            tryRootKeepAlive();
+            KeepAliveService.startAndProtect(this);
             Toast.makeText(this, "Enable 'CF Auto Clicker' in Accessibility", Toast.LENGTH_LONG).show();
             try {
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
             } catch (Exception ignored) {}
         });
 
+        btnBattery.setOnClickListener(v -> requestUnrestrictedBattery());
+
         btnPause.setOnClickListener(v -> {
+            if (!KeepAliveService.isRunning()) {
+                KeepAliveService.startAndProtect(this);
+            }
             CfClickerService.setPaused(!CfClickerService.isPaused());
             refreshStatus();
         });
 
         btnRearm.setOnClickListener(v -> {
+            if (!KeepAliveService.isRunning()) {
+                KeepAliveService.startAndProtect(this);
+            }
             CfClickerService.rearmNow();
             refreshStatus();
             Toast.makeText(this, "Re-armed — ready for next CF page", Toast.LENGTH_SHORT).show();
@@ -91,7 +104,13 @@ public class MainActivity extends AppCompatActivity {
             refreshStatus();
         });
 
-        tryRootKeepAlive();
+        btnStopAll.setOnClickListener(v -> {
+            KeepAliveService.stopCompletely(this);
+            refreshStatus();
+            Toast.makeText(this, "Background Watchdog & KeepAlive stopped", Toast.LENGTH_SHORT).show();
+        });
+
+        KeepAliveService.startAndProtect(this);
         requestNotifPermIfNeeded();
     }
 
@@ -103,9 +122,32 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void requestUnrestrictedBattery() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+                return;
+            } catch (Exception ignored) {}
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Exception ignored) {}
+    }
+
+    private boolean isBatteryUnrestricted() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        if (!KeepAliveService.isManuallyStopped(this) && !KeepAliveService.isRunning()) {
+            KeepAliveService.startAndProtect(this);
+        }
         CfClickerService.ensureOverlayVisible();
         refreshHandler.post(refreshRunnable);
     }
@@ -119,6 +161,9 @@ public class MainActivity extends AppCompatActivity {
     private void refreshStatus() {
         boolean connected = CfClickerService.isConnected();
         boolean paused = CfClickerService.isPaused();
+        boolean kaRunning = KeepAliveService.isRunning();
+        boolean rootOk = KeepAliveService.isRootProtected();
+        boolean rootChecked = KeepAliveService.isRootChecked();
 
         if (connected) {
             tvServiceStatus.setText("● Service: ON");
@@ -136,6 +181,31 @@ public class MainActivity extends AppCompatActivity {
             tvState.setTextColor(0xFFFF8A80);
         }
 
+        if (KeepAliveService.isManuallyStopped(this)) {
+            tvKeepAliveStatus.setText("KeepAlive: Stopped manually");
+            tvKeepAliveStatus.setTextColor(0xFFFF8A80);
+        } else if (kaRunning && rootOk) {
+            tvKeepAliveStatus.setText("KeepAlive ON · Root Watchdog Active ✓");
+            tvKeepAliveStatus.setTextColor(0xFF00E676);
+        } else if (kaRunning && rootChecked) {
+            tvKeepAliveStatus.setText("KeepAlive ON · Grant Root in Magisk for 6h Watchdog");
+            tvKeepAliveStatus.setTextColor(0xFFFFB300);
+        } else if (kaRunning) {
+            tvKeepAliveStatus.setText("KeepAlive ON · Checking Root...");
+            tvKeepAliveStatus.setTextColor(0xFFA5D6A7);
+        } else {
+            tvKeepAliveStatus.setText("KeepAlive: Starting...");
+            tvKeepAliveStatus.setTextColor(0xFFFFB300);
+        }
+
+        if (isBatteryUnrestricted()) {
+            btnBattery.setText("Battery Unrestricted ✓");
+            btnBattery.setBackgroundTintList(ColorStateList.valueOf(0xFF2E3B2E));
+        } else {
+            btnBattery.setText("Allow Unrestricted Battery (Tap Here)");
+            btnBattery.setBackgroundTintList(ColorStateList.valueOf(0xFF6A1B9A));
+        }
+
         if (paused) {
             btnPause.setText("Resume (▶)");
             btnPause.setBackgroundTintList(ColorStateList.valueOf(0xFF1565C0));
@@ -146,42 +216,5 @@ public class MainActivity extends AppCompatActivity {
 
         tvLastAction.setText(CfClickerService.getLastAction());
         tvTapCount.setText("Taps: " + CfClickerService.getTapCount());
-    }
-
-    private void tryRootKeepAlive() {
-        new Thread(() -> {
-            try {
-                String pkg = getPackageName();
-                // Whitelist from Android Doze & MIUI/HyperOS background restriction
-                Process pw = Runtime.getRuntime().exec(new String[]{"su", "-c",
-                        "dumpsys deviceidle whitelist +" + pkg + ";" +
-                        " cmd appops set " + pkg + " RUN_IN_BACKGROUND allow;" +
-                        " cmd appops set " + pkg + " RUN_ANY_IN_BACKGROUND allow;" +
-                        " cmd appops set " + pkg + " SYSTEM_ALERT_WINDOW allow"});
-                pw.waitFor();
-
-                if (CfClickerService.isConnected()) return;
-
-                String comp = pkg + "/" + CfClickerService.class.getName();
-                Process p1 = Runtime.getRuntime().exec(
-                        new String[]{"su", "-c", "settings get secure enabled_accessibility_services"});
-                BufferedReader br = new BufferedReader(new InputStreamReader(p1.getInputStream()));
-                String cur = br.readLine();
-                p1.waitFor();
-                if (cur == null || cur.trim().equals("null")) cur = "";
-                cur = cur.trim();
-                if (!cur.contains(comp)) {
-                    String next = cur.isEmpty() ? comp : (cur + ":" + comp);
-                    Process p2 = Runtime.getRuntime().exec(new String[]{"su", "-c",
-                            "settings put secure enabled_accessibility_services '" + next + "'" +
-                            " && settings put secure accessibility_enabled 1"});
-                    p2.waitFor();
-                } else {
-                    Process p3 = Runtime.getRuntime().exec(new String[]{"su", "-c",
-                            "settings put secure accessibility_enabled 1"});
-                    p3.waitFor();
-                }
-            } catch (Exception ignored) {}
-        }, "RootKeepAlive").start();
     }
 }
