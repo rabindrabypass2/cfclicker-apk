@@ -7,27 +7,35 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
 import java.io.BufferedReader;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * KeepAliveService — Real started Foreground Service (START_STICKY) + Root Watchdog Launcher.
+ * KeepAliveService v1.5
  *
- * Ensures the app process survives MIUI/HyperOS/Android 12-15 background freezes and LMK
- * for multi-hour (5-6h+) continuous operation, and automatically rebinds CfClickerService
- * if the OS ever drops Accessibility binding.
+ * 1. True started Foreground Service (START_STICKY, specialUse) keeping app priority elevated.
+ * 2. Primary host of FloatingPillManager (TYPE_APPLICATION_OVERLAY), so the pill NEVER
+ *    disappears if AccessibilityService rebinds or switches windows.
+ * 3. Writes an epoch-second heartbeat file (`files/hb`) when Accessibility is alive;
+ *    a detached single-instance root daemon (`cf_watchdog.sh`) checks both `pidof` and `hb`
+ *    freshness every 6s and automatically revives/rebinds both services if frozen or killed.
  */
 public class KeepAliveService extends Service {
 
@@ -44,6 +52,11 @@ public class KeepAliveService extends Service {
     private static volatile KeepAliveService instance;
     private static volatile boolean rootProtected = false;
     private static volatile boolean rootChecked = false;
+    private static volatile String watchdogPid = "";
+    private static final AtomicBoolean setupInProgress = new AtomicBoolean(false);
+    private static final AtomicBoolean rebindInProgress = new AtomicBoolean(false);
+
+    private static final FloatingPillManager appPill = new FloatingPillManager();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private PowerManager powerManager;
@@ -56,17 +69,20 @@ public class KeepAliveService extends Service {
         public void run() {
             if (instance != KeepAliveService.this) return;
             try {
-                updateNotificationIfNeeded();
                 boolean screenOn = powerManager == null
                         || Build.VERSION.SDK_INT < Build.VERSION_CODES.KITKAT_WATCH
                         || powerManager.isInteractive();
 
+                updateNotificationIfNeeded();
+
+                if (CfClickerService.isConnected() || !screenOn) {
+                    writeHeartbeat(KeepAliveService.this);
+                }
+
                 if (screenOn) {
+                    refreshOverlayInternal(KeepAliveService.this);
                     if (CfClickerService.isConnected()) {
                         disconnectedTicks = 0;
-                        if (CfClickerService.isShowFloatingBar()) {
-                            CfClickerService.ensureOverlayVisible();
-                        }
                     } else {
                         disconnectedTicks++;
                         if (disconnectedTicks >= 2 && !isManuallyStopped(KeepAliveService.this)) {
@@ -78,13 +94,20 @@ public class KeepAliveService extends Service {
             } catch (Throwable t) {
                 Log.w(TAG, "checkLoop error", t);
             }
-            handler.postDelayed(this, 5000L);
+            handler.postDelayed(this, 3500L);
         }
     };
 
     public static boolean isRunning() { return instance != null; }
     public static boolean isRootProtected() { return rootProtected; }
     public static boolean isRootChecked() { return rootChecked; }
+    public static String getWatchdogPid() { return watchdogPid; }
+    public static boolean isAppOverlayActive() { return appPill.isHostedAsAppOverlay(); }
+
+    public static boolean canDrawAppOverlay(Context ctx) {
+        if (ctx == null) return false;
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(ctx);
+    }
 
     public static boolean isManuallyStopped(Context ctx) {
         if (ctx == null) return false;
@@ -114,16 +137,51 @@ public class KeepAliveService extends Service {
         if (ctx == null) return;
         setManuallyStopped(ctx, true);
         CfClickerService.setPaused(true);
+        appPill.remove();
+        CfClickerService.removeBackupPill();
         new Thread(() -> {
-            try {
-                Runtime.getRuntime().exec(new String[]{"su", "-c",
-                        "rm -f " + FLAG_FILE + "; " +
-                        "if [ -f " + PID_FILE + " ]; then kill $(cat " + PID_FILE + ") 2>/dev/null; rm -f " + PID_FILE + "; fi"});
-            } catch (Throwable ignored) {}
+            runSuScript("rm -f " + FLAG_FILE + "\n" +
+                    "if [ -f " + PID_FILE + " ]; then kill $(cat " + PID_FILE + ") 2>/dev/null; rm -f " + PID_FILE + "; fi\n");
+            watchdogPid = "";
         }, "StopWatchdog").start();
         try {
             ctx.stopService(new Intent(ctx, KeepAliveService.class));
         } catch (Throwable ignored) {}
+    }
+
+    public static void refreshOverlay(Context ctx) {
+        KeepAliveService svc = instance;
+        if (svc != null) {
+            svc.handler.post(() -> svc.refreshOverlayInternal(svc));
+        } else if (ctx != null && !CfClickerService.isShowFloatingBar()) {
+            appPill.remove();
+        }
+    }
+
+    public static void notifyPillStateChanged() {
+        if (appPill.isAttached()) {
+            appPill.updateState();
+        }
+    }
+
+    private void refreshOverlayInternal(Context ctx) {
+        if (!CfClickerService.isShowFloatingBar()) {
+            appPill.remove();
+            CfClickerService.removeBackupPill();
+            return;
+        }
+        if (canDrawAppOverlay(ctx)) {
+            appPill.ensureAttached(ctx, true);
+            if (appPill.isAttached()) {
+                CfClickerService.removeBackupPill();
+            } else {
+                // If Xiaomi blocked app overlay despite permission, keep A11y backup pill alive
+                CfClickerService.ensureBackupPill();
+            }
+        } else {
+            appPill.remove();
+            CfClickerService.ensureBackupPill();
+        }
     }
 
     @Override
@@ -133,21 +191,23 @@ public class KeepAliveService extends Service {
         powerManager = (PowerManager) getSystemService(POWER_SERVICE);
         notifManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         promoteToForeground();
+        writeHeartbeat(this);
+        refreshOverlayInternal(this);
         handler.removeCallbacks(checkLoop);
-        handler.postDelayed(checkLoop, 4000L);
+        handler.postDelayed(checkLoop, 3000L);
         applyRootKeepAliveAsync(getApplicationContext(), false);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         promoteToForeground();
+        refreshOverlayInternal(this);
         return START_STICKY;
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
-        // If user swipes app from Recents while keepalive is active, ensure watchdog stays armed
         if (!isManuallyStopped(this)) {
             applyRootKeepAliveAsync(getApplicationContext(), false);
         }
@@ -156,6 +216,7 @@ public class KeepAliveService extends Service {
     @Override
     public void onDestroy() {
         handler.removeCallbacks(checkLoop);
+        appPill.remove();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE);
@@ -225,55 +286,58 @@ public class KeepAliveService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    private static void writeHeartbeat(Context ctx) {
+        try {
+            File f = new File(ctx.getFilesDir(), "hb");
+            try (FileOutputStream fos = new FileOutputStream(f, false)) {
+                String ts = String.valueOf(System.currentTimeMillis() / 1000L);
+                fos.write(ts.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {}
+    }
+
     // ───────────────────────── Root Protection & Self-Healing Daemon ─────────────────────────
 
     public static void applyRootKeepAliveAsync(final Context ctx, final boolean enableAccessibilityIfNeeded) {
         if (ctx == null || isManuallyStopped(ctx)) return;
+        if (!setupInProgress.compareAndSet(false, true)) return;
+
         new Thread(() -> {
             try {
                 final String pkg = ctx.getPackageName();
                 final String comp = pkg + "/" + CfClickerService.class.getName();
+                final String svcComp = pkg + "/" + KeepAliveService.class.getName();
+                final String hbPath = new File(ctx.getFilesDir(), "hb").getAbsolutePath();
                 final int myPid = android.os.Process.myPid();
 
-                // Check root first cleanly
-                Process pId = Runtime.getRuntime().exec(new String[]{"su", "-c", "id"});
-                BufferedReader idBr = new BufferedReader(new InputStreamReader(pId.getInputStream()));
-                String idOut = idBr.readLine();
-                int idRc = pId.waitFor();
-                boolean hasRoot = (idRc == 0 && idOut != null && idOut.contains("uid=0"));
+                String idOut = runSuScript("id\n");
+                boolean hasRoot = idOut != null && idOut.contains("uid=0");
                 rootChecked = true;
                 rootProtected = hasRoot;
                 if (!hasRoot) return;
 
-                StringBuilder cmd = new StringBuilder();
-                cmd.append("dumpsys deviceidle whitelist +").append(pkg).append(" >/dev/null 2>&1; ");
-                cmd.append("am set-standby-bucket ").append(pkg).append(" active >/dev/null 2>&1; ");
-                cmd.append("cmd appops set ").append(pkg).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1; ");
-                cmd.append("cmd appops set ").append(pkg).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; ");
-                cmd.append("cmd appops set ").append(pkg).append(" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1; ");
-                cmd.append("cmd appops set ").append(pkg).append(" WAKE_LOCK allow >/dev/null 2>&1; ");
-                cmd.append("cmd appops set ").append(pkg).append(" 10008 allow >/dev/null 2>&1; ");
-                cmd.append("cmd appops set ").append(pkg).append(" 10021 allow >/dev/null 2>&1; ");
-                cmd.append("echo -900 > /proc/").append(myPid).append("/oom_score_adj 2>/dev/null; ");
-
-                if (enableAccessibilityIfNeeded && !CfClickerService.isConnected()) {
-                    cmd.append("CUR=$(settings get secure enabled_accessibility_services); ");
-                    cmd.append("case \"$CUR\" in ");
-                    cmd.append("*").append(comp).append("*) ;; ");
-                    cmd.append("\"\"|\"null\") settings put secure enabled_accessibility_services '").append(comp).append("' ;; ");
-                    cmd.append("*) settings put secure enabled_accessibility_services \"${CUR}:").append(comp).append("\" ;; ");
-                    cmd.append("esac; ");
-                    cmd.append("settings put secure accessibility_enabled 1; ");
-                }
-
-                // Launch lightweight single-instance root watchdog daemon for 5-6h+ persistence
-                String watchdogBody =
+                String watchdogScript =
                         "#!/system/bin/sh\n" +
                         "echo $$ > " + PID_FILE + "\n" +
                         "PKG='" + pkg + "'\n" +
                         "COMP='" + comp + "'\n" +
-                        "SVC='" + pkg + "/" + KeepAliveService.class.getName() + "'\n" +
-                        "ensure_a11y() {\n" +
+                        "SVC='" + svcComp + "'\n" +
+                        "HB_FILE='" + hbPath + "'\n" +
+                        "rebind_a11y() {\n" +
+                        "  CUR=$(settings get secure enabled_accessibility_services)\n" +
+                        "  CLEAN=$(printf '%s' \"$CUR\" | sed \"s|:$COMP||g; s|$COMP:||g; s|$COMP||g\")\n" +
+                        "  if [ -n \"$CLEAN\" ] && [ \"$CLEAN\" != \"null\" ]; then\n" +
+                        "    settings put secure enabled_accessibility_services \"$CLEAN\"\n" +
+                        "    sleep 0.3\n" +
+                        "    settings put secure enabled_accessibility_services \"${CLEAN}:$COMP\"\n" +
+                        "  else\n" +
+                        "    settings put secure enabled_accessibility_services ''\n" +
+                        "    sleep 0.3\n" +
+                        "    settings put secure enabled_accessibility_services \"$COMP\"\n" +
+                        "  fi\n" +
+                        "  settings put secure accessibility_enabled 1\n" +
+                        "}\n" +
+                        "ensure_a11y_listed() {\n" +
                         "  CUR=$(settings get secure enabled_accessibility_services)\n" +
                         "  case \"$CUR\" in\n" +
                         "    *\"$COMP\"*) ;;\n" +
@@ -287,65 +351,142 @@ public class KeepAliveService extends Service {
                         "  [ -f " + FLAG_FILE + " ] || break\n" +
                         "  P=$(pidof \"$PKG\" 2>/dev/null)\n" +
                         "  if [ -z \"$P\" ]; then\n" +
-                        "    ensure_a11y\n" +
+                        "    rebind_a11y\n" +
                         "    am start-foreground-service -n \"$SVC\" >/dev/null 2>&1 || am startservice -n \"$SVC\" >/dev/null 2>&1\n" +
                         "  else\n" +
                         "    for x in $P; do echo -900 > /proc/$x/oom_score_adj 2>/dev/null; done\n" +
-                        "    dumpsys activity services \"$PKG\" 2>/dev/null | grep -q KeepAliveService || am start-foreground-service -n \"$SVC\" >/dev/null 2>&1\n" +
-                        "    ensure_a11y\n" +
+                        "    ensure_a11y_listed\n" +
+                        "    NOW=$(date +%s 2>/dev/null || echo 0)\n" +
+                        "    HB=$(cat \"$HB_FILE\" 2>/dev/null || echo 0)\n" +
+                        "    if [ \"$NOW\" -gt 0 ] 2>/dev/null && [ \"$HB\" -gt 0 ] 2>/dev/null; then\n" +
+                        "      DIFF=$((NOW - HB))\n" +
+                        "      if [ \"$DIFF\" -gt 18 ]; then\n" +
+                        "        if dumpsys power 2>/dev/null | grep -qi 'Awake'; then\n" +
+                        "          rebind_a11y\n" +
+                        "          am start-foreground-service -n \"$SVC\" >/dev/null 2>&1 || am startservice -n \"$SVC\" >/dev/null 2>&1\n" +
+                        "          echo \"$NOW\" > \"$HB_FILE\" 2>/dev/null\n" +
+                        "        fi\n" +
+                        "      fi\n" +
+                        "    fi\n" +
                         "  fi\n" +
                         "done\n" +
                         "rm -f " + PID_FILE + "\n";
 
-                cmd.append("touch ").append(FLAG_FILE).append("; ");
-                cmd.append("ALIVE=0; if [ -f ").append(PID_FILE).append(" ]; then WP=$(cat ").append(PID_FILE).append("); ");
-                cmd.append("if [ -n \"$WP\" ] && kill -0 \"$WP\" 2>/dev/null; then ALIVE=1; fi; fi; ");
-                cmd.append("if [ \"$ALIVE\" = \"0\" ]; then ");
-                cmd.append("cat <<'EOF_CFW' > ").append(SCRIPT_FILE).append("\n").append(watchdogBody).append("EOF_CFW\n");
-                cmd.append("chmod 755 ").append(SCRIPT_FILE).append("; ");
-                cmd.append("setsid sh ").append(SCRIPT_FILE).append(" </dev/null >/dev/null 2>&1 & ");
-                cmd.append("fi");
+                StringBuilder cmd = new StringBuilder();
+                cmd.append("dumpsys deviceidle whitelist +").append(pkg).append(" >/dev/null 2>&1\n");
+                cmd.append("am set-standby-bucket ").append(pkg).append(" active >/dev/null 2>&1\n");
+                cmd.append("cmd appops set ").append(pkg).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1\n");
+                cmd.append("cmd appops set ").append(pkg).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1\n");
+                cmd.append("cmd appops set ").append(pkg).append(" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1\n");
+                cmd.append("cmd appops set ").append(pkg).append(" WAKE_LOCK allow >/dev/null 2>&1\n");
+                cmd.append("cmd appops set ").append(pkg).append(" 10008 allow >/dev/null 2>&1\n");
+                cmd.append("cmd appops set ").append(pkg).append(" 10021 allow >/dev/null 2>&1\n");
+                cmd.append("echo -900 > /proc/").append(myPid).append("/oom_score_adj 2>/dev/null\n");
 
-                Process pExec = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd.toString()});
-                pExec.waitFor();
+                if (enableAccessibilityIfNeeded && !CfClickerService.isConnected()) {
+                    cmd.append("CUR=$(settings get secure enabled_accessibility_services)\n");
+                    cmd.append("case \"$CUR\" in\n");
+                    cmd.append("  *").append(comp).append("*) ;;\n");
+                    cmd.append("  \"\"|\"null\") settings put secure enabled_accessibility_services '").append(comp).append("' ;;\n");
+                    cmd.append("  *) settings put secure enabled_accessibility_services \"${CUR}:").append(comp).append("\" ;;\n");
+                    cmd.append("esac\n");
+                    cmd.append("settings put secure accessibility_enabled 1\n");
+                }
+
+                cmd.append("touch ").append(FLAG_FILE).append("\n");
+                cmd.append("ALIVE=0\n");
+                cmd.append("if [ -f ").append(PID_FILE).append(" ]; then\n");
+                cmd.append("  WP=$(cat ").append(PID_FILE).append(" 2>/dev/null)\n");
+                cmd.append("  if [ -n \"$WP\" ] && kill -0 \"$WP\" 2>/dev/null; then ALIVE=1; fi\n");
+                cmd.append("fi\n");
+                cmd.append("if [ \"$ALIVE\" = \"0\" ]; then\n");
+                cmd.append("  cat <<'EOF_CFW' > ").append(SCRIPT_FILE).append("\n");
+                cmd.append(watchdogScript);
+                cmd.append("EOF_CFW\n");
+                cmd.append("  chmod 755 ").append(SCRIPT_FILE).append("\n");
+                cmd.append("  if command -v setsid >/dev/null 2>&1; then\n");
+                cmd.append("    setsid /system/bin/sh ").append(SCRIPT_FILE).append(" </dev/null >/dev/null 2>&1 &\n");
+                cmd.append("  elif command -v nohup >/dev/null 2>&1; then\n");
+                cmd.append("    nohup /system/bin/sh ").append(SCRIPT_FILE).append(" </dev/null >/dev/null 2>&1 &\n");
+                cmd.append("  else\n");
+                cmd.append("    /system/bin/sh ").append(SCRIPT_FILE).append(" </dev/null >/dev/null 2>&1 &\n");
+                cmd.append("  fi\n");
+                cmd.append("  sleep 0.3\n");
+                cmd.append("fi\n");
+                cmd.append("echo \"WDPID=$(cat ").append(PID_FILE).append(" 2>/dev/null)\"\n");
+
+                String out = runSuScript(cmd.toString());
+                if (out != null) {
+                    for (String line : out.split("\n")) {
+                        if (line.startsWith("WDPID=")) {
+                            watchdogPid = line.substring(6).trim();
+                        }
+                    }
+                }
+                refreshOverlay(ctx);
             } catch (Throwable t) {
                 rootChecked = true;
                 Log.w(TAG, "applyRootKeepAlive failed: " + t.getMessage());
+            } finally {
+                setupInProgress.set(false);
             }
         }, "RootWatchdogSetup").start();
     }
 
     /** Force-rebinds AccessibilityService cleanly via root if Android dropped its binder. */
-    private static void forceRebindAccessibilityAsync(final Context ctx) {
-        if (!rootProtected && rootChecked) return;
+    public static void forceRebindAccessibilityAsync(final Context ctx) {
+        if (ctx == null || (!rootProtected && rootChecked)) return;
+        if (!rebindInProgress.compareAndSet(false, true)) return;
+
         new Thread(() -> {
             try {
                 String comp = ctx.getPackageName() + "/" + CfClickerService.class.getName();
-                Process p1 = Runtime.getRuntime().exec(
-                        new String[]{"su", "-c", "settings get secure enabled_accessibility_services"});
-                BufferedReader br = new BufferedReader(new InputStreamReader(p1.getInputStream()));
-                String cur = br.readLine();
-                p1.waitFor();
-                if (cur == null || cur.trim().equals("null")) cur = "";
-                cur = cur.trim();
-
-                if (cur.contains(comp)) {
-                    // Toggle comp out briefly so AccessibilityManagerService re-binds the service
-                    String without = cur.replace(":" + comp, "").replace(comp + ":", "").replace(comp, "").trim();
-                    String restore = without.isEmpty() ? comp : (without + ":" + comp);
-                    String toggleCmd = "settings put secure enabled_accessibility_services '" + without + "'; " +
-                            "sleep 0.4; " +
-                            "settings put secure enabled_accessibility_services '" + restore + "'; " +
-                            "settings put secure accessibility_enabled 1";
-                    Process p2 = Runtime.getRuntime().exec(new String[]{"su", "-c", toggleCmd});
-                    p2.waitFor();
-                } else {
-                    String next = cur.isEmpty() ? comp : (cur + ":" + comp);
-                    Process p2 = Runtime.getRuntime().exec(new String[]{"su", "-c",
-                            "settings put secure enabled_accessibility_services '" + next + "' && settings put secure accessibility_enabled 1"});
-                    p2.waitFor();
-                }
-            } catch (Throwable ignored) {}
+                String script =
+                        "CUR=$(settings get secure enabled_accessibility_services)\n" +
+                        "CLEAN=$(printf '%s' \"$CUR\" | sed 's|:" + comp + "||g; s|" + comp + ":||g; s|" + comp + "||g')\n" +
+                        "if [ -n \"$CLEAN\" ] && [ \"$CLEAN\" != \"null\" ]; then\n" +
+                        "  settings put secure enabled_accessibility_services \"$CLEAN\"\n" +
+                        "  sleep 0.35\n" +
+                        "  settings put secure enabled_accessibility_services \"${CLEAN}:" + comp + "\"\n" +
+                        "else\n" +
+                        "  settings put secure enabled_accessibility_services ''\n" +
+                        "  sleep 0.35\n" +
+                        "  settings put secure enabled_accessibility_services '" + comp + "'\n" +
+                        "fi\n" +
+                        "settings put secure accessibility_enabled 1\n";
+                runSuScript(script);
+            } catch (Throwable ignored) {
+            } finally {
+                rebindInProgress.set(false);
+            }
         }, "RebindA11y").start();
+    }
+
+    private static String runSuScript(String script) {
+        Process p = null;
+        try {
+            p = new ProcessBuilder("su").redirectErrorStream(true).start();
+            try (DataOutputStream os = new DataOutputStream(p.getOutputStream())) {
+                os.writeBytes(script);
+                if (!script.endsWith("\n")) os.writeBytes("\n");
+                os.writeBytes("exit\n");
+                os.flush();
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line).append('\n');
+                }
+            }
+            p.waitFor();
+            return sb.toString();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (p != null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+            }
+        }
     }
 }
