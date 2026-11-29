@@ -2,14 +2,9 @@ package com.rabindra.cfclicker;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.ServiceInfo;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -35,8 +30,6 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-
-import androidx.core.app.NotificationCompat;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -69,8 +62,6 @@ public class CfClickerService extends AccessibilityService {
     private static final String KEY_FLOATING = "show_floating_bar";
     private static final String KEY_PILL_X = "pill_x";
     private static final String KEY_PILL_Y = "pill_y";
-    private static final String CHANNEL_ID = "cf_monitor_channel";
-    private static final int NOTIF_ID = 101;
     private static final Random RANDOM = new Random();
 
     private enum State { ARMED, PENDING_TAP, TAPPED }
@@ -104,12 +95,13 @@ public class CfClickerService extends AccessibilityService {
     private HardwareTap hwTap;
     private volatile boolean hwReady = false;
 
-    // Floating mini control pill (TYPE_ACCESSIBILITY_OVERLAY)
+    // Floating mini control pill
     private LinearLayout floatingView;
     private WindowManager.LayoutParams floatingLp;
     private View dotStatus;
     private TextView tvPillState;
     private TextView btnPillToggle;
+    private String lastPillUiKey = "";
 
     private static final long HEARTBEAT_MS = 700L;
     private static final long HEARTBEAT_IDLE_MS = 2000L;
@@ -152,7 +144,9 @@ public class CfClickerService extends AccessibilityService {
         powerManager = (PowerManager) getSystemService(POWER_SERVICE);
         loadPrefs(this);
 
-        startForegroundKeepalive();
+        if (!KeepAliveService.isRunning() && !KeepAliveService.isManuallyStopped(this)) {
+            KeepAliveService.startAndProtect(this);
+        }
 
         hwTap = new HardwareTap(this);
         new Thread(() -> {
@@ -179,7 +173,6 @@ public class CfClickerService extends AccessibilityService {
     @Override
     public boolean onUnbind(Intent intent) {
         mainHandler.removeCallbacks(heartbeatRunnable);
-        stopForegroundKeepalive();
         cleanupOverlay();
         instance = null;
         return super.onUnbind(intent);
@@ -188,7 +181,6 @@ public class CfClickerService extends AccessibilityService {
     @Override
     public void onDestroy() {
         mainHandler.removeCallbacks(heartbeatRunnable);
-        stopForegroundKeepalive();
         cleanupOverlay();
         cancelPendingTap();
         cancelNonCfWatch();
@@ -202,58 +194,6 @@ public class CfClickerService extends AccessibilityService {
             return powerManager.isInteractive();
         }
         return true;
-    }
-
-    // ───────────────────────── Foreground Keepalive ─────────────────────────
-
-    private void startForegroundKeepalive() {
-        try {
-            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
-                NotificationChannel ch = new NotificationChannel(
-                        CHANNEL_ID,
-                        "CF Auto Clicker Service",
-                        NotificationManager.IMPORTANCE_LOW);
-                ch.setDescription("Keeps Cloudflare Turnstile auto-clicker running");
-                ch.setShowBadge(false);
-                ch.setSound(null, null);
-                nm.createNotificationChannel(ch);
-            }
-
-            Intent launchIntent = new Intent(this, MainActivity.class);
-            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                    ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
-                    : PendingIntent.FLAG_UPDATE_CURRENT;
-            PendingIntent pi = PendingIntent.getActivity(this, 0, launchIntent, piFlags);
-
-            Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-                    .setContentTitle("CF Auto Clicker Active")
-                    .setContentText("Monitoring pages for Cloudflare Turnstile")
-                    .setOngoing(true)
-                    .setPriority(NotificationCompat.PRIORITY_LOW)
-                    .setContentIntent(pi)
-                    .build();
-
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-            } else {
-                startForeground(NOTIF_ID, notif);
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "startForegroundKeepalive skipped: " + t.getMessage());
-        }
-    }
-
-    private void stopForegroundKeepalive() {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE);
-            } else {
-                stopForeground(true);
-            }
-        } catch (Throwable ignored) {}
     }
 
     // ───────────────────────── Public Static API ─────────────────────────
@@ -619,8 +559,14 @@ public class CfClickerService extends AccessibilityService {
                 if (windows != null) {
                     List<AccessibilityNodeInfo> secondary = new ArrayList<>();
                     for (AccessibilityWindowInfo w : windows) {
-                        if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                        if (w == null) continue;
+                        if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                            try { w.recycle(); } catch (Throwable ignored) {}
+                            continue;
+                        }
                         AccessibilityNodeInfo r = w.getRoot();
+                        boolean focusedOrActive = w.isActive() || w.isFocused();
+                        try { w.recycle(); } catch (Throwable ignored) {}
                         if (r == null) continue;
                         CharSequence pkg = r.getPackageName();
                         String pkgStr = pkg != null ? pkg.toString() : "";
@@ -628,7 +574,7 @@ public class CfClickerService extends AccessibilityService {
                             r.recycle();
                             continue;
                         }
-                        if (w.isActive() || w.isFocused()) {
+                        if (focusedOrActive) {
                             candidates.add(r);
                         } else {
                             secondary.add(r);
@@ -1112,10 +1058,14 @@ public class CfClickerService extends AccessibilityService {
             int savedX = sp.getInt(KEY_PILL_X, defX);
             int savedY = sp.getInt(KEY_PILL_Y, defY);
 
+            int overlayType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Settings.canDrawOverlays(this)) {
+                overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+            }
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    overlayType,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT);
@@ -1154,7 +1104,17 @@ public class CfClickerService extends AccessibilityService {
             label.setOnTouchListener(dragListener);
             dot.setOnTouchListener(dragListener);
 
-            windowManager.addView(pill, lp);
+            lastPillUiKey = "";
+            try {
+                windowManager.addView(pill, lp);
+            } catch (Exception firstErr) {
+                if (lp.type != WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
+                    lp.type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+                    windowManager.addView(pill, lp);
+                } else {
+                    throw firstErr;
+                }
+            }
             this.floatingView = pill;
             this.floatingLp = lp;
             updateFloatingPill();
@@ -1172,6 +1132,7 @@ public class CfClickerService extends AccessibilityService {
         dotStatus = null;
         tvPillState = null;
         btnPillToggle = null;
+        lastPillUiKey = "";
     }
 
     private void cleanupOverlay() {
@@ -1180,6 +1141,9 @@ public class CfClickerService extends AccessibilityService {
 
     private void updateFloatingPill() {
         if (floatingView == null || dotStatus == null || tvPillState == null || btnPillToggle == null) return;
+        final String uiKey = paused + ":" + offlineOrRotating + ":" + state + ":" + tapCount;
+        if (uiKey.equals(lastPillUiKey)) return;
+        lastPillUiKey = uiKey;
         mainHandler.post(() -> {
             if (floatingView == null) return;
             int dotColor;
