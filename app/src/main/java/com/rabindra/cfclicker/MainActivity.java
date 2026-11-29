@@ -27,6 +27,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView tvTapCount;
     private Button btnEnable;
     private Button btnBattery;
+    private Button btnOverlay;
     private Button btnPause;
     private Button btnRearm;
     private Button btnReset;
@@ -56,6 +57,7 @@ public class MainActivity extends AppCompatActivity {
         tvTapCount        = findViewById(R.id.tv_tap_count);
         btnEnable         = findViewById(R.id.btn_enable);
         btnBattery        = findViewById(R.id.btn_battery);
+        btnOverlay        = findViewById(R.id.btn_overlay);
         btnPause          = findViewById(R.id.btn_pause);
         btnRearm          = findViewById(R.id.btn_rearm);
         btnReset          = findViewById(R.id.btn_reset);
@@ -81,6 +83,7 @@ public class MainActivity extends AppCompatActivity {
         });
 
         btnBattery.setOnClickListener(v -> requestUnrestrictedBattery());
+        btnOverlay.setOnClickListener(v -> requestOverlayPermission());
 
         btnPause.setOnClickListener(v -> {
             if (!KeepAliveService.isRunning()) {
@@ -136,6 +139,18 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception ignored) {}
     }
 
+    private void requestOverlayPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+                return;
+            } catch (Exception ignored) {}
+        }
+        Toast.makeText(this, "Overlay permission ready", Toast.LENGTH_SHORT).show();
+    }
+
     private boolean isBatteryUnrestricted() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
@@ -148,7 +163,7 @@ public class MainActivity extends AppCompatActivity {
         if (!KeepAliveService.isManuallyStopped(this) && !KeepAliveService.isRunning()) {
             KeepAliveService.startAndProtect(this);
         }
-        CfClickerService.ensureOverlayVisible();
+        KeepAliveService.refreshOverlay(this);
         refreshHandler.post(refreshRunnable);
     }
 
@@ -181,14 +196,17 @@ public class MainActivity extends AppCompatActivity {
             tvState.setTextColor(0xFFFF8A80);
         }
 
+        String wdPid = KeepAliveService.getWatchdogPid();
+        String overlayMode = KeepAliveService.isAppOverlayActive() ? "AppOverlay ✓" : "A11yOverlay";
         if (KeepAliveService.isManuallyStopped(this)) {
             tvKeepAliveStatus.setText("KeepAlive: Stopped manually");
             tvKeepAliveStatus.setTextColor(0xFFFF8A80);
         } else if (kaRunning && rootOk) {
-            tvKeepAliveStatus.setText("KeepAlive ON · Root Watchdog Active ✓");
+            String pidTxt = wdPid.isEmpty() ? "Active" : ("PID " + wdPid);
+            tvKeepAliveStatus.setText("KeepAlive ON · Watchdog " + pidTxt + " ✓ · " + overlayMode);
             tvKeepAliveStatus.setTextColor(0xFF00E676);
         } else if (kaRunning && rootChecked) {
-            tvKeepAliveStatus.setText("KeepAlive ON · Grant Root in Magisk for 6h Watchdog");
+            tvKeepAliveStatus.setText("KeepAlive ON · No Root · " + overlayMode);
             tvKeepAliveStatus.setTextColor(0xFFFFB300);
         } else if (kaRunning) {
             tvKeepAliveStatus.setText("KeepAlive ON · Checking Root...");
@@ -199,11 +217,19 @@ public class MainActivity extends AppCompatActivity {
         }
 
         if (isBatteryUnrestricted()) {
-            btnBattery.setText("Battery Unrestricted ✓");
+            btnBattery.setText("Battery OK ✓");
             btnBattery.setBackgroundTintList(ColorStateList.valueOf(0xFF2E3B2E));
         } else {
-            btnBattery.setText("Allow Unrestricted Battery (Tap Here)");
+            btnBattery.setText("Allow Battery (Tap)");
             btnBattery.setBackgroundTintList(ColorStateList.valueOf(0xFF6A1B9A));
+        }
+
+        if (KeepAliveService.canDrawAppOverlay(this)) {
+            btnOverlay.setText("Overlay OK ✓");
+            btnOverlay.setBackgroundTintList(ColorStateList.valueOf(0xFF2E3B2E));
+        } else {
+            btnOverlay.setText("Allow Overlay (Tap)");
+            btnOverlay.setBackgroundTintList(ColorStateList.valueOf(0xFF00695C));
         }
 
         if (paused) {
