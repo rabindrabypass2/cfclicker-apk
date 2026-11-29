@@ -1,7 +1,10 @@
 package com.rabindra.cfclicker;
 
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -65,7 +68,7 @@ public class MainActivity extends AppCompatActivity {
                 CfClickerService.setUseRootHardwareTap(this, isChecked));
 
         btnEnable.setOnClickListener(v -> {
-            tryRootEnable();
+            tryRootKeepAlive();
             Toast.makeText(this, "Enable 'CF Auto Clicker' in Accessibility", Toast.LENGTH_LONG).show();
             try {
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
@@ -88,12 +91,22 @@ public class MainActivity extends AppCompatActivity {
             refreshStatus();
         });
 
-        tryRootEnable();
+        tryRootKeepAlive();
+        requestNotifPermIfNeeded();
+    }
+
+    private void requestNotifPermIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1001);
+            }
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        CfClickerService.ensureOverlayVisible();
         refreshHandler.post(refreshRunnable);
     }
 
@@ -135,11 +148,21 @@ public class MainActivity extends AppCompatActivity {
         tvTapCount.setText("Taps: " + CfClickerService.getTapCount());
     }
 
-    private void tryRootEnable() {
-        if (CfClickerService.isConnected()) return;
+    private void tryRootKeepAlive() {
         new Thread(() -> {
             try {
-                String comp = getPackageName() + "/" + CfClickerService.class.getName();
+                String pkg = getPackageName();
+                // Whitelist from Android Doze & MIUI/HyperOS background restriction
+                Process pw = Runtime.getRuntime().exec(new String[]{"su", "-c",
+                        "dumpsys deviceidle whitelist +" + pkg + ";" +
+                        " cmd appops set " + pkg + " RUN_IN_BACKGROUND allow;" +
+                        " cmd appops set " + pkg + " RUN_ANY_IN_BACKGROUND allow;" +
+                        " cmd appops set " + pkg + " SYSTEM_ALERT_WINDOW allow"});
+                pw.waitFor();
+
+                if (CfClickerService.isConnected()) return;
+
+                String comp = pkg + "/" + CfClickerService.class.getName();
                 Process p1 = Runtime.getRuntime().exec(
                         new String[]{"su", "-c", "settings get secure enabled_accessibility_services"});
                 BufferedReader br = new BufferedReader(new InputStreamReader(p1.getInputStream()));
@@ -159,6 +182,6 @@ public class MainActivity extends AppCompatActivity {
                     p3.waitFor();
                 }
             } catch (Exception ignored) {}
-        }, "RootEnableA11y").start();
+        }, "RootKeepAlive").start();
     }
 }
