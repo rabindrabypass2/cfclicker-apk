@@ -2,9 +2,14 @@ package com.rabindra.cfclicker;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -15,6 +20,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
@@ -28,6 +34,8 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.core.app.NotificationCompat;
+
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.util.ArrayDeque;
@@ -38,16 +46,18 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * CfClickerService — PlayStore Auto-Clicker style Cloudflare Turnstile Detector & Tapper.
+ * CfClickerService v1.2 — Persistent PlayStore Auto-Clicker for Cloudflare Turnstile.
  *
- * State Machine:
- *   ARMED       -> Monitoring all app/browser windows for a CF Turnstile verification page.
- *   PENDING_TAP -> CF page detected; short settle timer runs, then re-scans fresh coordinates
- *                  and fires ONE tap on the checkbox center.
- *   TAPPED      -> Box has been tapped. Stops clicking on this CF page until:
- *                  (a) browser navigates away to a non-CF page for >= 1.2s, OR
- *                  (b) host domain changes cleanly to a different CF page, OR
- *                  (c) user taps Re-arm (↻) on the floating control pill / app.
+ * Key reliability guarantees:
+ *  - Persistent low-priority foreground notification so MIUI/HyperOS/Android cannot kill it.
+ *  - Active 700ms interactive-screen heartbeat: catches silent OOPIF/iframe renders and
+ *    auto-reattaches the floating control pill if detached by OEM window animations.
+ *  - Accurate TAPPED -> ARMED reset across all scenarios:
+ *      1. Navigated away from CF (>= 450ms non-CF)
+ *      2. Host domain changed (e.g. liteshort.com -> gadinow.in)
+ *      3. Ray ID changed (challenge reload / NEW IP / new session — even on same host!)
+ *      4. Widget spun "Verifying..." / disappeared then reset back to unchecked box (>= 4s)
+ *      5. Manual Re-arm (↻) button on the floating pill
  */
 public class CfClickerService extends AccessibilityService {
 
@@ -55,6 +65,10 @@ public class CfClickerService extends AccessibilityService {
     private static final String PREFS = "cf_clicker_prefs";
     private static final String KEY_ROOT_TAP = "use_root_hw_tap";
     private static final String KEY_FLOATING = "show_floating_bar";
+    private static final String KEY_PILL_X = "pill_x";
+    private static final String KEY_PILL_Y = "pill_y";
+    private static final String CHANNEL_ID = "cf_monitor_channel";
+    private static final int NOTIF_ID = 101;
     private static final Random RANDOM = new Random();
 
     private enum State { ARMED, PENDING_TAP, TAPPED }
@@ -69,12 +83,16 @@ public class CfClickerService extends AccessibilityService {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
+    private PowerManager powerManager;
 
     private volatile State state = State.ARMED;
     private volatile long lastTapTime = 0;
     private volatile long firstNonCfSeenAt = 0;
     private volatile String tappedHost = "";
     private volatile String tappedRayId = "";
+    private volatile boolean hadExactDomAtTap = false;
+    private volatile boolean sawVerifyingAfterTap = false;
+    private volatile boolean sawBoxGoneAfterTap = false;
     private volatile int pendingGen = 0;
     private Runnable pendingTapRunnable = null;
     private Runnable nonCfRearmRunnable = null;
@@ -82,17 +100,41 @@ public class CfClickerService extends AccessibilityService {
     private HardwareTap hwTap;
     private volatile boolean hwReady = false;
 
-    // Floating mini control pill (TYPE_ACCESSIBILITY_OVERLAY — needs zero extra permissions)
+    // Floating mini control pill (TYPE_ACCESSIBILITY_OVERLAY)
     private LinearLayout floatingView;
     private WindowManager.LayoutParams floatingLp;
     private View dotStatus;
     private TextView tvPillState;
     private TextView btnPillToggle;
 
-    private static final long NON_CF_CLEAR_MS = 1200L;
-    private static final long MIN_BETWEEN_TAPS_MS = 2500L;
+    private static final long HEARTBEAT_MS = 700L;
+    private static final long NON_CF_CLEAR_MS = 450L;
+    private static final long MIN_BETWEEN_TAPS_MS = 2200L;
     private static final Pattern DOMAIN_PATTERN =
             Pattern.compile("^(?:https?://)?(?:www\\.)?([a-z0-9-]+\\.[a-z0-9.-]{2,})(?:/.*)?$");
+    private static final Pattern RAY_HEX_PATTERN =
+            Pattern.compile("^[0-9a-f]{12,24}$");
+
+    private final Runnable heartbeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (instance != CfClickerService.this) return;
+            try {
+                boolean screenOn = isScreenInteractive();
+                if (screenOn) {
+                    if (showFloatingBar) {
+                        ensureFloatingPillAlive();
+                    }
+                    if (!paused) {
+                        evaluateCurrentScreen();
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "heartbeat error", e);
+            }
+            mainHandler.postDelayed(this, HEARTBEAT_MS);
+        }
+    };
 
     // ───────────────────────── Lifecycle ─────────────────────────
 
@@ -101,7 +143,10 @@ public class CfClickerService extends AccessibilityService {
         super.onServiceConnected();
         instance = this;
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        powerManager = (PowerManager) getSystemService(POWER_SERVICE);
         loadPrefs(this);
+
+        startForegroundKeepalive();
 
         hwTap = new HardwareTap(this);
         new Thread(() -> {
@@ -110,9 +155,16 @@ public class CfClickerService extends AccessibilityService {
 
         resetStateToArmed("Ready — watching pages");
         if (showFloatingBar) {
-            mainHandler.post(this::createFloatingPill);
+            mainHandler.post(this::ensureFloatingPillAlive);
         }
+        mainHandler.removeCallbacks(heartbeatRunnable);
+        mainHandler.postDelayed(heartbeatRunnable, HEARTBEAT_MS);
         Log.d(TAG, "CfClickerService connected");
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        return START_STICKY;
     }
 
     @Override
@@ -120,6 +172,8 @@ public class CfClickerService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(Intent intent) {
+        mainHandler.removeCallbacks(heartbeatRunnable);
+        stopForegroundKeepalive();
         cleanupOverlay();
         instance = null;
         return super.onUnbind(intent);
@@ -127,11 +181,73 @@ public class CfClickerService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        mainHandler.removeCallbacks(heartbeatRunnable);
+        stopForegroundKeepalive();
         cleanupOverlay();
         cancelPendingTap();
         cancelNonCfWatch();
         instance = null;
         super.onDestroy();
+    }
+
+    private boolean isScreenInteractive() {
+        if (powerManager == null) return true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
+            return powerManager.isInteractive();
+        }
+        return true;
+    }
+
+    // ───────────────────────── Foreground Keepalive ─────────────────────────
+
+    private void startForegroundKeepalive() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
+                NotificationChannel ch = new NotificationChannel(
+                        CHANNEL_ID,
+                        "CF Auto Clicker Service",
+                        NotificationManager.IMPORTANCE_LOW);
+                ch.setDescription("Keeps Cloudflare Turnstile auto-clicker running");
+                ch.setShowBadge(false);
+                ch.setSound(null, null);
+                nm.createNotificationChannel(ch);
+            }
+
+            Intent launchIntent = new Intent(this, MainActivity.class);
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    ? PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                    : PendingIntent.FLAG_UPDATE_CURRENT;
+            PendingIntent pi = PendingIntent.getActivity(this, 0, launchIntent, piFlags);
+
+            Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                    .setContentTitle("CF Auto Clicker Active")
+                    .setContentText("Monitoring pages for Cloudflare Turnstile")
+                    .setOngoing(true)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .setContentIntent(pi)
+                    .build();
+
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIF_ID, notif);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "startForegroundKeepalive skipped: " + t.getMessage());
+        }
+    }
+
+    private void stopForegroundKeepalive() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {}
     }
 
     // ───────────────────────── Public Static API ─────────────────────────
@@ -164,9 +280,16 @@ public class CfClickerService extends AccessibilityService {
         CfClickerService svc = instance;
         if (svc != null) {
             svc.mainHandler.post(() -> {
-                if (show) svc.createFloatingPill();
+                if (show) svc.ensureFloatingPillAlive();
                 else svc.removeFloatingPill();
             });
+        }
+    }
+
+    public static void ensureOverlayVisible() {
+        CfClickerService svc = instance;
+        if (svc != null && showFloatingBar) {
+            svc.mainHandler.post(svc::ensureFloatingPillAlive);
         }
     }
 
@@ -236,6 +359,9 @@ public class CfClickerService extends AccessibilityService {
         state = State.ARMED;
         tappedHost = "";
         tappedRayId = "";
+        hadExactDomAtTap = false;
+        sawVerifyingAfterTap = false;
+        sawBoxGoneAfterTap = false;
         firstNonCfSeenAt = 0;
         stateLabel = label;
         updateFloatingPill();
@@ -262,7 +388,7 @@ public class CfClickerService extends AccessibilityService {
     private void evaluateCurrentScreen() {
         if (paused) return;
 
-        ScanResult res = scanActiveWindow();
+        ScanResult res = scanActiveWindows();
         if (res == null) return;
 
         if (state == State.ARMED) {
@@ -286,9 +412,8 @@ public class CfClickerService extends AccessibilityService {
                 return;
             }
 
-            // Box or Turnstile challenge is present! Schedule ONE settle+tap check.
             boolean exactDomSeen = (res.checkboxRect != null || res.widgetBoxRect != null || res.labelRect != null);
-            int settleDelayMs = exactDomSeen ? (620 + RANDOM.nextInt(320)) : (1750 + RANDOM.nextInt(450));
+            int settleDelayMs = exactDomSeen ? (520 + RANDOM.nextInt(260)) : (1500 + RANDOM.nextInt(400));
 
             state = State.PENDING_TAP;
             stateLabel = exactDomSeen ? "CF box found — tapping..." : "CF page found — locating box...";
@@ -301,8 +426,7 @@ public class CfClickerService extends AccessibilityService {
         }
 
         if (state == State.PENDING_TAP) {
-            // Do NOT queue a second tap. Only cancel if user already left CF before tap fired.
-            if (!res.hasCfChallenge && res.nodeCount >= 5) {
+            if (!res.hasCfChallenge && !res.isVerifyingNow && res.nodeCount >= 4) {
                 cancelPendingTap();
                 stateLabel = "Ready — watching pages";
                 updateFloatingPill();
@@ -311,23 +435,59 @@ public class CfClickerService extends AccessibilityService {
         }
 
         if (state == State.TAPPED) {
+            long now = System.currentTimeMillis();
+
             if (res.hasCfChallenge || res.isVerifyingNow) {
                 firstNonCfSeenAt = 0;
                 cancelNonCfWatch();
 
-                // If browser jumped straight from one CF domain to another CF domain (e.g. liteshort -> gadinow)
-                if (res.hasCfChallenge && !res.isVerifyingNow
-                        && !res.cfHost.isEmpty() && !tappedHost.isEmpty()
-                        && !res.cfHost.equalsIgnoreCase(tappedHost)) {
-                    resetStateToArmed("New CF host: " + res.cfHost);
-                    evaluateCurrentScreen();
+                // Update late-discovered Ray ID / Host if blank at tap instant
+                if (tappedRayId.isEmpty() && !res.rayId.isEmpty() && now - lastTapTime < 2000L) {
+                    tappedRayId = res.rayId;
+                }
+                if (tappedHost.isEmpty() && !res.cfHost.isEmpty() && now - lastTapTime < 2000L) {
+                    tappedHost = res.cfHost;
+                }
+
+                if (res.isVerifyingNow) {
+                    sawVerifyingAfterTap = true;
+                } else if (hadExactDomAtTap
+                        && res.checkboxRect == null && res.widgetBoxRect == null && res.labelRect == null
+                        && now - lastTapTime >= 900L) {
+                    sawBoxGoneAfterTap = true;
+                }
+
+                if (res.hasCfChallenge && !res.isVerifyingNow) {
+                    // Case A: Host changed (e.g. liteshort.com -> gadinow.in)
+                    if (!res.cfHost.isEmpty() && !tappedHost.isEmpty()
+                            && !res.cfHost.equalsIgnoreCase(tappedHost)) {
+                        resetStateToArmed("New CF host: " + res.cfHost);
+                        evaluateCurrentScreen();
+                        return;
+                    }
+
+                    // Case B: Ray ID changed on same host (CF reloaded challenge / NEW IP / manual refresh)
+                    if (!res.rayId.isEmpty() && !tappedRayId.isEmpty()
+                            && !res.rayId.equalsIgnoreCase(tappedRayId)
+                            && now - lastTapTime >= 1500L) {
+                        resetStateToArmed("New Ray ID — re-armed");
+                        evaluateCurrentScreen();
+                        return;
+                    }
+
+                    // Case C: Box spun "Verifying..." or vanished, then reset back to unchecked box
+                    boolean hasFreshBox = (res.checkboxRect != null || res.widgetBoxRect != null || res.labelRect != null);
+                    if ((sawVerifyingAfterTap || sawBoxGoneAfterTap) && hasFreshBox && now - lastTapTime >= 3800L) {
+                        resetStateToArmed("CF reset — re-armed");
+                        evaluateCurrentScreen();
+                        return;
+                    }
                 }
                 return;
             }
 
-            // Non-CF screen observed (and enough content to not be a transient blank frame)
-            if (res.nodeCount >= 4) {
-                long now = System.currentTimeMillis();
+            // Non-CF screen observed -> re-arm once sustained for NON_CF_CLEAR_MS
+            if (res.nodeCount >= 3) {
                 if (firstNonCfSeenAt == 0) {
                     firstNonCfSeenAt = now;
                     scheduleNonCfRearmCheck();
@@ -342,9 +502,9 @@ public class CfClickerService extends AccessibilityService {
         cancelNonCfWatch();
         nonCfRearmRunnable = () -> {
             if (paused || state != State.TAPPED) return;
-            ScanResult check = scanActiveWindow();
-            if (check != null && !check.hasCfChallenge && !check.isVerifyingNow && check.nodeCount >= 4) {
-                if (firstNonCfSeenAt > 0 && System.currentTimeMillis() - firstNonCfSeenAt >= NON_CF_CLEAR_MS - 100) {
+            ScanResult check = scanActiveWindows();
+            if (check != null && !check.hasCfChallenge && !check.isVerifyingNow && check.nodeCount >= 3) {
+                if (firstNonCfSeenAt > 0 && System.currentTimeMillis() - firstNonCfSeenAt >= NON_CF_CLEAR_MS - 60) {
                     resetStateToArmed("Ready — watching pages");
                 } else {
                     scheduleNonCfRearmCheck();
@@ -353,34 +513,33 @@ public class CfClickerService extends AccessibilityService {
                 firstNonCfSeenAt = 0;
             }
         };
-        mainHandler.postDelayed(nonCfRearmRunnable, NON_CF_CLEAR_MS + 80);
+        mainHandler.postDelayed(nonCfRearmRunnable, NON_CF_CLEAR_MS + 60);
     }
 
     private void onPendingTapReady(int gen) {
         if (paused || state != State.PENDING_TAP || gen != pendingGen) return;
         pendingTapRunnable = null;
 
-        // Fresh re-scan right before tapping so we always have live settled coordinates
-        ScanResult fresh = scanActiveWindow();
+        ScanResult fresh = scanActiveWindows();
         if (fresh == null || !fresh.hasCfChallenge) {
             resetStateToArmed("CF cleared before tap");
             return;
         }
         if (fresh.isVerifyingNow) {
-            // Spinner running — wait slightly longer and check once more
             stateLabel = "CF spinning — waiting...";
             updateFloatingPill();
             final int nextGen = ++pendingGen;
             pendingTapRunnable = () -> onPendingTapReady(nextGen);
-            mainHandler.postDelayed(pendingTapRunnable, 1200);
+            mainHandler.postDelayed(pendingTapRunnable, 1100);
             return;
         }
 
         PointHit hit = resolveTapPoint(fresh);
-        fireSingleTap(hit.x, hit.y, hit.tierLabel, fresh.cfHost, fresh.rayId);
+        boolean exactDom = (fresh.checkboxRect != null || fresh.widgetBoxRect != null || fresh.labelRect != null);
+        fireSingleTap(hit.x, hit.y, hit.tierLabel, fresh.cfHost, fresh.rayId, exactDom);
     }
 
-    // ───────────────────────── Active Window & BFS Tree Scan ─────────────────────────
+    // ───────────────────────── Multi-Window & BFS Tree Scan ─────────────────────────
 
     private static class PointHit {
         final int x, y;
@@ -410,15 +569,15 @@ public class CfClickerService extends AccessibilityService {
         final List<Rect> midWidgetCandidates = new ArrayList<>();
     }
 
-    private AccessibilityNodeInfo obtainTargetRoot() {
+    private List<AccessibilityNodeInfo> obtainCandidateRoots() {
+        List<AccessibilityNodeInfo> candidates = new ArrayList<>();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             try {
                 List<AccessibilityWindowInfo> windows = getWindows();
-                AccessibilityNodeInfo fallback = null;
                 if (windows != null) {
+                    List<AccessibilityNodeInfo> secondary = new ArrayList<>();
                     for (AccessibilityWindowInfo w : windows) {
-                        if (w == null) continue;
-                        if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                        if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
                         AccessibilityNodeInfo r = w.getRoot();
                         if (r == null) continue;
                         CharSequence pkg = r.getPackageName();
@@ -428,29 +587,58 @@ public class CfClickerService extends AccessibilityService {
                             continue;
                         }
                         if (w.isActive() || w.isFocused()) {
-                            if (fallback != null) fallback.recycle();
-                            return r;
+                            candidates.add(r);
+                        } else {
+                            secondary.add(r);
                         }
-                        if (fallback == null) fallback = r;
-                        else r.recycle();
                     }
-                    if (fallback != null) return fallback;
+                    // Keep up to 2 application windows total (handles split-screen / popup overlays)
+                    for (AccessibilityNodeInfo s : secondary) {
+                        if (candidates.size() < 2) candidates.add(s);
+                        else s.recycle();
+                    }
                 }
             } catch (Exception ignored) {}
         }
-        AccessibilityNodeInfo active = getRootInActiveWindow();
-        if (active != null) {
-            CharSequence pkg = active.getPackageName();
-            if (pkg != null && getPackageName().equals(pkg.toString())) {
-                active.recycle();
-                return null;
+        if (candidates.isEmpty()) {
+            AccessibilityNodeInfo active = getRootInActiveWindow();
+            if (active != null) {
+                CharSequence pkg = active.getPackageName();
+                if (pkg != null && getPackageName().equals(pkg.toString())) {
+                    active.recycle();
+                } else {
+                    candidates.add(active);
+                }
             }
         }
-        return active;
+        return candidates;
     }
 
-    private ScanResult scanActiveWindow() {
-        AccessibilityNodeInfo root = obtainTargetRoot();
+    private ScanResult scanActiveWindows() {
+        List<AccessibilityNodeInfo> roots = obtainCandidateRoots();
+        if (roots.isEmpty()) return null;
+
+        ScanResult best = null;
+        for (int i = 0; i < roots.size(); i++) {
+            AccessibilityNodeInfo r = roots.get(i);
+            ScanResult cur = scanSingleRoot(r); // recycles r and all children
+            if (cur != null) {
+                if (cur.hasCfChallenge || cur.isVerifyingNow) {
+                    // Recycle remaining un-scanned roots immediately
+                    for (int j = i + 1; j < roots.size(); j++) {
+                        try { roots.get(j).recycle(); } catch (Exception ignored) {}
+                    }
+                    return cur;
+                }
+                if (best == null || cur.nodeCount > best.nodeCount) {
+                    best = cur;
+                }
+            }
+        }
+        return best;
+    }
+
+    private ScanResult scanSingleRoot(AccessibilityNodeInfo root) {
         if (root == null) return null;
 
         DisplayMetrics dm = new DisplayMetrics();
@@ -473,7 +661,7 @@ public class CfClickerService extends AccessibilityService {
         int visited = 0;
 
         try {
-            while (!queue.isEmpty() && visited < 650) {
+            while (!queue.isEmpty() && visited < 700) {
                 AccessibilityNodeInfo n = queue.poll();
                 if (n == null) continue;
                 visited++;
@@ -510,15 +698,20 @@ public class CfClickerService extends AccessibilityService {
                         }
                     }
 
-                    // Ray ID extraction (bottom footer)
+                    // Ray ID extraction: either "Ray ID: <hex>" or split sibling hex node in bottom 25%
                     if (combinedL.contains("ray id:")) {
                         int idx = combinedL.indexOf("ray id:");
                         String after = combinedL.substring(idx + 7).trim();
                         if (!after.isEmpty()) {
-                            res.rayId = after.split("\\s+")[0];
+                            String tok = after.split("\\s+")[0];
+                            if (tok.length() >= 8) res.rayId = tok;
                         }
                         res.rayIdRect = new Rect(r);
                         hasOuterText = true;
+                    } else if (res.rayId.isEmpty() && r.top > sh * 0.75f && !txtL.isEmpty()
+                            && RAY_HEX_PATTERN.matcher(txtL).matches()) {
+                        res.rayId = txtL;
+                        res.rayIdRect = new Rect(r);
                     }
 
                     // CF interstitial & widget signals
@@ -564,7 +757,7 @@ public class CfClickerService extends AccessibilityService {
                         res.isVerifyingNow = true;
                     }
 
-                    // Privacy / Help link inside Turnstile widget (must be above bottom footer)
+                    // Privacy / Help link inside Turnstile widget (above footer)
                     if (res.privacyRect == null
                             && r.left > sw * 0.50f && r.top > sh * 0.20f && r.bottom < sh * 0.78f
                             && (txtL.equals("privacy") || txtL.equals("help") || txtL.equals("terms")
@@ -617,7 +810,6 @@ public class CfClickerService extends AccessibilityService {
         float d = res.density;
         int sw = res.screenW;
 
-        // Reference Y from widgetBox or label or anchor paragraph
         int refY = -1;
         if (res.widgetBoxRect != null) refY = res.widgetBoxRect.centerY();
         else if (res.labelRect != null) refY = res.labelRect.centerY();
@@ -627,7 +819,6 @@ public class CfClickerService extends AccessibilityService {
         Rect best = null;
         int bestScore = Integer.MAX_VALUE;
         for (Rect r : res.allCheckboxes) {
-            // Turnstile checkbox sits in the left half of screen
             if (r.centerX() > sw * 0.55f) continue;
             int score = (refY > 0) ? Math.abs(r.centerY() - refY) : 0;
             if (score < bestScore) {
@@ -644,26 +835,19 @@ public class CfClickerService extends AccessibilityService {
         int sw = res.screenW;
         int sh = res.screenH;
 
-        // Tier 1: Direct CheckBox Accessibility node
         if (res.checkboxRect != null) {
             return new PointHit(res.checkboxRect.centerX(), res.checkboxRect.centerY(), "box");
         }
-
-        // Tier 2a: Full Turnstile widget container box ("Verify you are human" / challenge iframe)
         if (res.widgetBoxRect != null) {
             int cx = res.widgetBoxRect.left + Math.round(28 * d);
             int cy = res.widgetBoxRect.centerY();
             return new PointHit(clampX(cx, sw), clampY(cy, sh), "widget");
         }
-
-        // Tier 2b: "Verify you are human" text label node
         if (res.labelRect != null) {
             int cx = Math.max(Math.round(sw * 0.088f), res.labelRect.left - Math.round(22 * d));
             int cy = res.labelRect.centerY();
             return new PointHit(clampX(cx, sw), clampY(cy, sh), "label");
         }
-
-        // Tier 3a: Privacy/Help link inside widget box (right side of same container)
         if (res.privacyRect != null) {
             int baseLeft = (res.anchorParagraphRect != null && res.anchorParagraphRect.left > 0 && res.anchorParagraphRect.left < sw * 0.3f)
                     ? res.anchorParagraphRect.left + Math.round(24 * d)
@@ -671,8 +855,6 @@ public class CfClickerService extends AccessibilityService {
             int cy = res.privacyRect.centerY() - Math.round(16 * d);
             return new PointHit(clampX(baseLeft, sw), clampY(cy, sh), "privacy");
         }
-
-        // Tier 3b: Iframe container box sitting directly between paragraph anchor and footer
         if (res.anchorParagraphRect != null && !res.midWidgetCandidates.isEmpty()) {
             int minTop = res.anchorParagraphRect.bottom + Math.round(10 * d);
             int maxBottom = (res.rayIdRect != null) ? res.rayIdRect.top : Math.round(sh * 0.80f);
@@ -684,8 +866,6 @@ public class CfClickerService extends AccessibilityService {
                 }
             }
         }
-
-        // Tier 4: Paragraph anchor ("This website uses a security service to protect against malicious bots...")
         if (res.anchorParagraphRect != null) {
             int leftRef = res.anchorParagraphRect.left;
             int cx = (leftRef > 0 && leftRef < sw * 0.30f)
@@ -696,8 +876,6 @@ public class CfClickerService extends AccessibilityService {
                 return new PointHit(clampX(cx, sw), clampY(cy, sh), "anchor");
             }
         }
-
-        // Tier 5: Calibrated fallback inside WebView / screen (measured from screenshot: ~9.2% sw, ~45.6% sh)
         if (res.webViewRect != null) {
             int cx = res.webViewRect.left + Math.round(res.webViewRect.width() * 0.092f);
             int cy = res.webViewRect.top + Math.round(res.webViewRect.height() * 0.405f);
@@ -717,12 +895,14 @@ public class CfClickerService extends AccessibilityService {
     // ───────────────────────── Single-Tap Execution ─────────────────────────
 
     private void fireSingleTap(final int tapX, final int tapY, final String tier,
-                               final String host, final String rayId) {
-        // Lock IMMEDIATELY before dispatching so rapid events cannot fire a second tap
+                               final String host, final String rayId, final boolean exactDom) {
         state = State.TAPPED;
         lastTapTime = System.currentTimeMillis();
         tappedHost = host != null ? host : "";
         tappedRayId = rayId != null ? rayId : "";
+        hadExactDomAtTap = exactDom;
+        sawVerifyingAfterTap = false;
+        sawBoxGoneAfterTap = false;
         firstNonCfSeenAt = 0;
         tapCount++;
 
@@ -737,7 +917,6 @@ public class CfClickerService extends AccessibilityService {
                 mainHandler.post(() -> {
                     showRing(tapX, tapY);
                     if (!ok) {
-                        // Fallback to PlayStore A11y gesture if root sendevent failed
                         dispatchA11yGesture(tapX, tapY, tier, thisNum, false);
                     }
                 });
@@ -757,7 +936,6 @@ public class CfClickerService extends AccessibilityService {
             return;
         }
 
-        // Tiny 0-1px human touch variance + natural 48-72ms tap hold (PlayStore Auto-Clicker style)
         float fx = screenX + (RANDOM.nextFloat() - 0.5f) * 2.0f;
         float fy = screenY + (RANDOM.nextFloat() - 0.5f) * 2.0f;
         int holdMs = 48 + RANDOM.nextInt(25);
@@ -799,6 +977,24 @@ public class CfClickerService extends AccessibilityService {
                 TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
     }
 
+    private void ensureFloatingPillAlive() {
+        if (!showFloatingBar || windowManager == null) return;
+        if (floatingView != null) {
+            boolean attached = Build.VERSION.SDK_INT < Build.VERSION_CODES.KITKAT || floatingView.isAttachedToWindow();
+            if (attached) {
+                updateFloatingPill();
+                return;
+            }
+            // Detached unexpectedly by OEM window animation / display change -> recreate
+            floatingView = null;
+            floatingLp = null;
+            dotStatus = null;
+            tvPillState = null;
+            btnPillToggle = null;
+        }
+        createFloatingPill();
+    }
+
     private void createFloatingPill() {
         if (floatingView != null || windowManager == null) {
             updateFloatingPill();
@@ -815,12 +1011,11 @@ public class CfClickerService extends AccessibilityService {
             pill.setPadding(padH, padV, padH, padV);
 
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.argb(225, 22, 26, 34));
+            bg.setColor(Color.argb(232, 22, 26, 34));
             bg.setCornerRadius(dp(20));
-            bg.setStroke(dp(1), Color.argb(110, 120, 140, 180));
+            bg.setStroke(dp(1), Color.argb(120, 120, 140, 180));
             pill.setBackground(bg);
 
-            // Status dot
             View dot = new View(this);
             LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(9), dp(9));
             dotLp.setMargins(0, 0, dp(6), 0);
@@ -828,7 +1023,6 @@ public class CfClickerService extends AccessibilityService {
             pill.addView(dot);
             this.dotStatus = dot;
 
-            // State text (also acts as drag handle!)
             TextView label = new TextView(this);
             label.setText("CF ON");
             label.setTextColor(Color.WHITE);
@@ -837,7 +1031,6 @@ public class CfClickerService extends AccessibilityService {
             pill.addView(label);
             this.tvPillState = label;
 
-            // Pause/Play button
             TextView btnToggle = new TextView(this);
             btnToggle.setText("⏸");
             btnToggle.setTextColor(Color.WHITE);
@@ -847,7 +1040,6 @@ public class CfClickerService extends AccessibilityService {
             pill.addView(btnToggle);
             this.btnPillToggle = btnToggle;
 
-            // Re-arm button (unlocks TAPPED if user wants another tap on current page)
             TextView btnRearm = new TextView(this);
             btnRearm.setText("↻");
             btnRearm.setTextColor(Color.parseColor("#80D8FF"));
@@ -856,7 +1048,17 @@ public class CfClickerService extends AccessibilityService {
             btnRearm.setOnClickListener(v -> rearmNow());
             pill.addView(btnRearm);
 
-            DisplayMetrics dm = getResources().getDisplayMetrics();
+            DisplayMetrics dm = new DisplayMetrics();
+            windowManager.getDefaultDisplay().getRealMetrics(dm);
+            final int sw = dm.widthPixels > 0 ? dm.widthPixels : getResources().getDisplayMetrics().widthPixels;
+            final int sh = dm.heightPixels > 0 ? dm.heightPixels : getResources().getDisplayMetrics().heightPixels;
+
+            SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+            int defX = Math.max(dp(8), sw - dp(160));
+            int defY = dp(115);
+            int savedX = sp.getInt(KEY_PILL_X, defX);
+            int savedY = sp.getInt(KEY_PILL_Y, defY);
+
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.WRAP_CONTENT,
@@ -865,10 +1067,9 @@ public class CfClickerService extends AccessibilityService {
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT);
             lp.gravity = Gravity.TOP | Gravity.START;
-            lp.x = Math.max(dp(8), dm.widthPixels - dp(155));
-            lp.y = dp(115);
+            lp.x = Math.max(dp(4), Math.min(sw - dp(125), savedX));
+            lp.y = Math.max(dp(28), Math.min(sh - dp(60), savedY));
 
-            // Drag support on pill / label
             View.OnTouchListener dragListener = new View.OnTouchListener() {
                 int initX, initY;
                 float touchX, touchY;
@@ -882,9 +1083,14 @@ public class CfClickerService extends AccessibilityService {
                             touchY = event.getRawY();
                             return true;
                         case MotionEvent.ACTION_MOVE:
-                            lp.x = initX + Math.round(event.getRawX() - touchX);
-                            lp.y = initY + Math.round(event.getRawY() - touchY);
+                            int nx = initX + Math.round(event.getRawX() - touchX);
+                            int ny = initY + Math.round(event.getRawY() - touchY);
+                            lp.x = Math.max(dp(4), Math.min(sw - dp(120), nx));
+                            lp.y = Math.max(dp(28), Math.min(sh - dp(55), ny));
                             try { windowManager.updateViewLayout(pill, lp); } catch (Exception ignored) {}
+                            return true;
+                        case MotionEvent.ACTION_UP:
+                            sp.edit().putInt(KEY_PILL_X, lp.x).putInt(KEY_PILL_Y, lp.y).apply();
                             return true;
                         default:
                             return false;
