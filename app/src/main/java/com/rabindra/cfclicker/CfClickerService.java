@@ -21,6 +21,8 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
@@ -93,6 +95,8 @@ public class CfClickerService extends AccessibilityService {
     private volatile boolean hadExactDomAtTap = false;
     private volatile boolean sawVerifyingAfterTap = false;
     private volatile boolean sawBoxGoneAfterTap = false;
+    private volatile boolean offlineOrRotating = false;
+    private volatile boolean wasAirplaneOrRotating = false;
     private volatile int pendingGen = 0;
     private Runnable pendingTapRunnable = null;
     private Runnable nonCfRearmRunnable = null;
@@ -108,6 +112,7 @@ public class CfClickerService extends AccessibilityService {
     private TextView btnPillToggle;
 
     private static final long HEARTBEAT_MS = 700L;
+    private static final long HEARTBEAT_IDLE_MS = 2000L;
     private static final long NON_CF_CLEAR_MS = 450L;
     private static final long MIN_BETWEEN_TAPS_MS = 2200L;
     private static final Pattern DOMAIN_PATTERN =
@@ -119,8 +124,9 @@ public class CfClickerService extends AccessibilityService {
         @Override
         public void run() {
             if (instance != CfClickerService.this) return;
+            boolean screenOn = false;
             try {
-                boolean screenOn = isScreenInteractive();
+                screenOn = isScreenInteractive();
                 if (screenOn) {
                     if (showFloatingBar) {
                         ensureFloatingPillAlive();
@@ -129,10 +135,10 @@ public class CfClickerService extends AccessibilityService {
                         evaluateCurrentScreen();
                     }
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 Log.w(TAG, "heartbeat error", e);
             }
-            mainHandler.postDelayed(this, HEARTBEAT_MS);
+            mainHandler.postDelayed(this, screenOn ? HEARTBEAT_MS : HEARTBEAT_IDLE_MS);
         }
     };
 
@@ -338,17 +344,29 @@ public class CfClickerService extends AccessibilityService {
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null || paused) return;
-        int type = event.getEventType();
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-                && type != AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            return;
+        try {
+            int type = event.getEventType();
+            if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                    && type != AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+                return;
+            }
+            CharSequence pkg = event.getPackageName();
+            if (pkg != null && getPackageName().equals(pkg.toString())) {
+                return;
+            }
+            evaluateCurrentScreen();
+        } catch (Throwable t) {
+            Log.w(TAG, "onAccessibilityEvent error", t);
         }
-        CharSequence pkg = event.getPackageName();
-        if (pkg != null && getPackageName().equals(pkg.toString())) {
-            return;
+    }
+
+    private boolean isSystemAirplaneModeOn() {
+        try {
+            return Settings.Global.getInt(getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0;
+        } catch (Throwable ignored) {
+            return false;
         }
-        evaluateCurrentScreen();
     }
 
     // ───────────────────────── Core State Machine ─────────────────────────
@@ -388,7 +406,30 @@ public class CfClickerService extends AccessibilityService {
     private void evaluateCurrentScreen() {
         if (paused) return;
 
+        boolean sysAirplane = isSystemAirplaneModeOn();
         ScanResult res = scanActiveWindows();
+        boolean uiRotating = (res != null && res.isRotatingIp);
+
+        if (sysAirplane || uiRotating) {
+            cancelPendingTap();
+            cancelNonCfWatch();
+            offlineOrRotating = true;
+            wasAirplaneOrRotating = true;
+            firstNonCfSeenAt = 0;
+            String waitMsg = sysAirplane ? "Airplane ON — waiting 4G..." : "Rotating IP — waiting 4G...";
+            if (!waitMsg.equals(stateLabel)) {
+                stateLabel = waitMsg;
+                updateFloatingPill();
+            }
+            return;
+        }
+
+        if (wasAirplaneOrRotating) {
+            offlineOrRotating = false;
+            wasAirplaneOrRotating = false;
+            resetStateToArmed("4G back — watching pages");
+        }
+
         if (res == null) return;
 
         if (state == State.ARMED) {
@@ -407,7 +448,7 @@ public class CfClickerService extends AccessibilityService {
                 }
                 return;
             }
-            long now = System.currentTimeMillis();
+            long now = SystemClock.elapsedRealtime();
             if (now - lastTapTime < MIN_BETWEEN_TAPS_MS) {
                 return;
             }
@@ -435,7 +476,7 @@ public class CfClickerService extends AccessibilityService {
         }
 
         if (state == State.TAPPED) {
-            long now = System.currentTimeMillis();
+            long now = SystemClock.elapsedRealtime();
 
             if (res.hasCfChallenge || res.isVerifyingNow) {
                 firstNonCfSeenAt = 0;
@@ -504,7 +545,7 @@ public class CfClickerService extends AccessibilityService {
             if (paused || state != State.TAPPED) return;
             ScanResult check = scanActiveWindows();
             if (check != null && !check.hasCfChallenge && !check.isVerifyingNow && check.nodeCount >= 3) {
-                if (firstNonCfSeenAt > 0 && System.currentTimeMillis() - firstNonCfSeenAt >= NON_CF_CLEAR_MS - 60) {
+                if (firstNonCfSeenAt > 0 && SystemClock.elapsedRealtime() - firstNonCfSeenAt >= NON_CF_CLEAR_MS - 60) {
                     resetStateToArmed("Ready — watching pages");
                 } else {
                     scheduleNonCfRearmCheck();
@@ -555,6 +596,7 @@ public class CfClickerService extends AccessibilityService {
         int nodeCount;
         boolean hasCfChallenge;
         boolean isVerifyingNow;
+        boolean isRotatingIp;
         String cfHost = "";
         String rayId = "";
         Rect webViewRect = null;
@@ -687,6 +729,14 @@ public class CfClickerService extends AccessibilityService {
                         res.webViewRect = new Rect(r);
                     }
 
+                    if (r.top < sh * 0.18f && (txtL.contains("airplane on")
+                            || txtL.contains("airplane off")
+                            || txtL.contains("connecting 4g")
+                            || txtL.contains("awaiting 4g")
+                            || txtL.contains("same ip!"))) {
+                        res.isRotatingIp = true;
+                    }
+
                     // Extract host from URL bar or top domain header
                     if (res.cfHost.isEmpty() && r.top < sh * 0.36f && !txtL.isEmpty() && txtL.length() <= 80) {
                         Matcher dmMatch = DOMAIN_PATTERN.matcher(txtL);
@@ -791,10 +841,13 @@ public class CfClickerService extends AccessibilityService {
                 }
                 n.recycle();
             }
+        } catch (Throwable ignored) {
         } finally {
             while (!queue.isEmpty()) {
-                AccessibilityNodeInfo rem = queue.poll();
-                if (rem != null) rem.recycle();
+                try {
+                    AccessibilityNodeInfo rem = queue.poll();
+                    if (rem != null) rem.recycle();
+                } catch (Throwable ignored) {}
             }
         }
 
@@ -897,7 +950,7 @@ public class CfClickerService extends AccessibilityService {
     private void fireSingleTap(final int tapX, final int tapY, final String tier,
                                final String host, final String rayId, final boolean exactDom) {
         state = State.TAPPED;
-        lastTapTime = System.currentTimeMillis();
+        lastTapTime = SystemClock.elapsedRealtime();
         tappedHost = host != null ? host : "";
         tappedRayId = rayId != null ? rayId : "";
         hadExactDomAtTap = exactDom;
@@ -1135,6 +1188,10 @@ public class CfClickerService extends AccessibilityService {
                 dotColor = Color.parseColor("#9E9E9E");
                 text = "PAUSED";
                 btnPillToggle.setText("▶");
+            } else if (offlineOrRotating) {
+                dotColor = Color.parseColor("#FF7043");
+                text = "4G WAIT";
+                btnPillToggle.setText("⏸");
             } else if (state == State.PENDING_TAP) {
                 dotColor = Color.parseColor("#00E5FF");
                 text = "TAP...";
