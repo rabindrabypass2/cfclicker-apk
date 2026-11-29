@@ -306,6 +306,7 @@ public class KeepAliveService extends Service {
             try {
                 final String pkg = ctx.getPackageName();
                 final String comp = pkg + "/" + CfClickerService.class.getName();
+                final String shortComp = pkg + "/." + CfClickerService.class.getSimpleName();
                 final String svcComp = pkg + "/" + KeepAliveService.class.getName();
                 final String hbPath = new File(ctx.getFilesDir(), "hb").getAbsolutePath();
                 final int myPid = android.os.Process.myPid();
@@ -321,18 +322,22 @@ public class KeepAliveService extends Service {
                         "echo $$ > " + PID_FILE + "\n" +
                         "PKG='" + pkg + "'\n" +
                         "COMP='" + comp + "'\n" +
+                        "SCOMP='" + shortComp + "'\n" +
                         "SVC='" + svcComp + "'\n" +
                         "HB_FILE='" + hbPath + "'\n" +
+                        "strip_comp() {\n" +
+                        "  printf '%s' \"$1\" | sed \"s|:$COMP||g; s|$COMP:||g; s|$COMP||g; s|:$SCOMP||g; s|$SCOMP:||g; s|$SCOMP||g\"\n" +
+                        "}\n" +
                         "rebind_a11y() {\n" +
                         "  CUR=$(settings get secure enabled_accessibility_services)\n" +
-                        "  CLEAN=$(printf '%s' \"$CUR\" | sed \"s|:$COMP||g; s|$COMP:||g; s|$COMP||g\")\n" +
+                        "  CLEAN=$(strip_comp \"$CUR\")\n" +
                         "  if [ -n \"$CLEAN\" ] && [ \"$CLEAN\" != \"null\" ]; then\n" +
                         "    settings put secure enabled_accessibility_services \"$CLEAN\"\n" +
-                        "    sleep 0.3\n" +
+                        "    sleep 0.35\n" +
                         "    settings put secure enabled_accessibility_services \"${CLEAN}:$COMP\"\n" +
                         "  else\n" +
                         "    settings put secure enabled_accessibility_services ''\n" +
-                        "    sleep 0.3\n" +
+                        "    sleep 0.35\n" +
                         "    settings put secure enabled_accessibility_services \"$COMP\"\n" +
                         "  fi\n" +
                         "  settings put secure accessibility_enabled 1\n" +
@@ -340,7 +345,7 @@ public class KeepAliveService extends Service {
                         "ensure_a11y_listed() {\n" +
                         "  CUR=$(settings get secure enabled_accessibility_services)\n" +
                         "  case \"$CUR\" in\n" +
-                        "    *\"$COMP\"*) ;;\n" +
+                        "    *\"$COMP\"*|*\"$SCOMP\"*) ;;\n" +
                         "    \"\"|\"null\") settings put secure enabled_accessibility_services \"$COMP\" ;;\n" +
                         "    *) settings put secure enabled_accessibility_services \"${CUR}:$COMP\" ;;\n" +
                         "  esac\n" +
@@ -361,7 +366,7 @@ public class KeepAliveService extends Service {
                         "    if [ \"$NOW\" -gt 0 ] 2>/dev/null && [ \"$HB\" -gt 0 ] 2>/dev/null; then\n" +
                         "      DIFF=$((NOW - HB))\n" +
                         "      if [ \"$DIFF\" -gt 18 ]; then\n" +
-                        "        if dumpsys power 2>/dev/null | grep -qi 'Awake'; then\n" +
+                        "        if dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then\n" +
                         "          rebind_a11y\n" +
                         "          am start-foreground-service -n \"$SVC\" >/dev/null 2>&1 || am startservice -n \"$SVC\" >/dev/null 2>&1\n" +
                         "          echo \"$NOW\" > \"$HB_FILE\" 2>/dev/null\n" +
@@ -373,8 +378,10 @@ public class KeepAliveService extends Service {
                         "rm -f " + PID_FILE + "\n";
 
                 StringBuilder cmd = new StringBuilder();
+                cmd.append("cmd deviceidle whitelist +").append(pkg).append(" >/dev/null 2>&1\n");
                 cmd.append("dumpsys deviceidle whitelist +").append(pkg).append(" >/dev/null 2>&1\n");
                 cmd.append("am set-standby-bucket ").append(pkg).append(" active >/dev/null 2>&1\n");
+                cmd.append("cmd appops set ").append(pkg).append(" ACCESS_RESTRICTED_SETTINGS allow >/dev/null 2>&1\n");
                 cmd.append("cmd appops set ").append(pkg).append(" RUN_IN_BACKGROUND allow >/dev/null 2>&1\n");
                 cmd.append("cmd appops set ").append(pkg).append(" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1\n");
                 cmd.append("cmd appops set ").append(pkg).append(" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1\n");
@@ -386,7 +393,7 @@ public class KeepAliveService extends Service {
                 if (enableAccessibilityIfNeeded && !CfClickerService.isConnected()) {
                     cmd.append("CUR=$(settings get secure enabled_accessibility_services)\n");
                     cmd.append("case \"$CUR\" in\n");
-                    cmd.append("  *").append(comp).append("*) ;;\n");
+                    cmd.append("  *").append(comp).append("*|*").append(shortComp).append("*) ;;\n");
                     cmd.append("  \"\"|\"null\") settings put secure enabled_accessibility_services '").append(comp).append("' ;;\n");
                     cmd.append("  *) settings put secure enabled_accessibility_services \"${CUR}:").append(comp).append("\" ;;\n");
                     cmd.append("esac\n");
@@ -441,9 +448,10 @@ public class KeepAliveService extends Service {
         new Thread(() -> {
             try {
                 String comp = ctx.getPackageName() + "/" + CfClickerService.class.getName();
+                String shortComp = ctx.getPackageName() + "/." + CfClickerService.class.getSimpleName();
                 String script =
                         "CUR=$(settings get secure enabled_accessibility_services)\n" +
-                        "CLEAN=$(printf '%s' \"$CUR\" | sed 's|:" + comp + "||g; s|" + comp + ":||g; s|" + comp + "||g')\n" +
+                        "CLEAN=$(printf '%s' \"$CUR\" | sed 's|:" + comp + "||g; s|" + comp + ":||g; s|" + comp + "||g; s|:" + shortComp + "||g; s|" + shortComp + ":||g; s|" + shortComp + "||g')\n" +
                         "if [ -n \"$CLEAN\" ] && [ \"$CLEAN\" != \"null\" ]; then\n" +
                         "  settings put secure enabled_accessibility_services \"$CLEAN\"\n" +
                         "  sleep 0.35\n" +
