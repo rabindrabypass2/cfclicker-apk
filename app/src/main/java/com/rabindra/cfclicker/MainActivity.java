@@ -1,6 +1,7 @@
 package com.rabindra.cfclicker;
 
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -10,21 +11,30 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.widget.SwitchCompat;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 
 public class MainActivity extends AppCompatActivity {
 
     private TextView tvServiceStatus;
+    private TextView tvState;
     private TextView tvLastAction;
     private TextView tvTapCount;
     private Button btnEnable;
+    private Button btnPause;
+    private Button btnRearm;
     private Button btnReset;
+    private SwitchCompat swFloating;
+    private SwitchCompat swRootTap;
 
     private final Handler refreshHandler = new Handler(Looper.getMainLooper());
     private final Runnable refreshRunnable = new Runnable() {
         @Override
         public void run() {
             refreshStatus();
-            refreshHandler.postDelayed(this, 800);
+            refreshHandler.postDelayed(this, 600);
         }
     };
 
@@ -32,21 +42,45 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        CfClickerService.loadPrefs(this);
 
         tvServiceStatus = findViewById(R.id.tv_service_status);
+        tvState         = findViewById(R.id.tv_state);
         tvLastAction    = findViewById(R.id.tv_last_action);
         tvTapCount      = findViewById(R.id.tv_tap_count);
         btnEnable       = findViewById(R.id.btn_enable);
+        btnPause        = findViewById(R.id.btn_pause);
+        btnRearm        = findViewById(R.id.btn_rearm);
         btnReset        = findViewById(R.id.btn_reset);
+        swFloating      = findViewById(R.id.sw_floating);
+        swRootTap       = findViewById(R.id.sw_root_tap);
+
+        swFloating.setChecked(CfClickerService.isShowFloatingBar());
+        swRootTap.setChecked(CfClickerService.isUseRootHardwareTap());
+
+        swFloating.setOnCheckedChangeListener((buttonView, isChecked) ->
+                CfClickerService.setShowFloatingBar(this, isChecked));
+
+        swRootTap.setOnCheckedChangeListener((buttonView, isChecked) ->
+                CfClickerService.setUseRootHardwareTap(this, isChecked));
 
         btnEnable.setOnClickListener(v -> {
-            // Try root-enable first
             tryRootEnable();
-            // Also open settings as fallback
             Toast.makeText(this, "Enable 'CF Auto Clicker' in Accessibility", Toast.LENGTH_LONG).show();
             try {
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
             } catch (Exception ignored) {}
+        });
+
+        btnPause.setOnClickListener(v -> {
+            CfClickerService.setPaused(!CfClickerService.isPaused());
+            refreshStatus();
+        });
+
+        btnRearm.setOnClickListener(v -> {
+            CfClickerService.rearmNow();
+            refreshStatus();
+            Toast.makeText(this, "Re-armed — ready for next CF page", Toast.LENGTH_SHORT).show();
         });
 
         btnReset.setOnClickListener(v -> {
@@ -54,7 +88,6 @@ public class MainActivity extends AppCompatActivity {
             refreshStatus();
         });
 
-        // Auto-enable via root on startup
         tryRootEnable();
     }
 
@@ -72,31 +105,44 @@ public class MainActivity extends AppCompatActivity {
 
     private void refreshStatus() {
         boolean connected = CfClickerService.isConnected();
+        boolean paused = CfClickerService.isPaused();
+
         if (connected) {
             tvServiceStatus.setText("● Service: ON");
             tvServiceStatus.setTextColor(0xFF00E676);
             btnEnable.setText("Service Active ✓");
-            btnEnable.setBackgroundTintList(
-                android.content.res.ColorStateList.valueOf(0xFF1B5E20));
+            btnEnable.setBackgroundTintList(ColorStateList.valueOf(0xFF1B5E20));
+            tvState.setText("State: " + CfClickerService.getStateLabel());
+            tvState.setTextColor(paused ? 0xFFFFB300 : 0xFF80D8FF);
         } else {
             tvServiceStatus.setText("● Service: OFF");
             tvServiceStatus.setTextColor(0xFFFF5252);
             btnEnable.setText("Enable Accessibility Service");
-            btnEnable.setBackgroundTintList(
-                android.content.res.ColorStateList.valueOf(0xFF1565C0));
+            btnEnable.setBackgroundTintList(ColorStateList.valueOf(0xFF1565C0));
+            tvState.setText("State: Accessibility OFF");
+            tvState.setTextColor(0xFFFF8A80);
         }
+
+        if (paused) {
+            btnPause.setText("Resume (▶)");
+            btnPause.setBackgroundTintList(ColorStateList.valueOf(0xFF1565C0));
+        } else {
+            btnPause.setText("Pause (⏸)");
+            btnPause.setBackgroundTintList(ColorStateList.valueOf(0xFFE65100));
+        }
+
         tvLastAction.setText(CfClickerService.getLastAction());
         tvTapCount.setText("Taps: " + CfClickerService.getTapCount());
     }
 
     private void tryRootEnable() {
+        if (CfClickerService.isConnected()) return;
         new Thread(() -> {
             try {
                 String comp = getPackageName() + "/" + CfClickerService.class.getName();
                 Process p1 = Runtime.getRuntime().exec(
-                    new String[]{"su", "-c", "settings get secure enabled_accessibility_services"});
-                java.io.BufferedReader br = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(p1.getInputStream()));
+                        new String[]{"su", "-c", "settings get secure enabled_accessibility_services"});
+                BufferedReader br = new BufferedReader(new InputStreamReader(p1.getInputStream()));
                 String cur = br.readLine();
                 p1.waitFor();
                 if (cur == null || cur.trim().equals("null")) cur = "";
@@ -104,11 +150,15 @@ public class MainActivity extends AppCompatActivity {
                 if (!cur.contains(comp)) {
                     String next = cur.isEmpty() ? comp : (cur + ":" + comp);
                     Process p2 = Runtime.getRuntime().exec(new String[]{"su", "-c",
-                        "settings put secure enabled_accessibility_services '" + next + "'" +
-                        " && settings put secure accessibility_enabled 1"});
+                            "settings put secure enabled_accessibility_services '" + next + "'" +
+                            " && settings put secure accessibility_enabled 1"});
                     p2.waitFor();
+                } else {
+                    Process p3 = Runtime.getRuntime().exec(new String[]{"su", "-c",
+                            "settings put secure accessibility_enabled 1"});
+                    p3.waitFor();
                 }
             } catch (Exception ignored) {}
-        }).start();
+        }, "RootEnableA11y").start();
     }
 }
