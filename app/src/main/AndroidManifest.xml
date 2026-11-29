@@ -27,7 +27,6 @@
         <service
             android:name=".CfClickerService"
             android:exported="true"
-            android:foregroundServiceType="specialUse"
             android:label="@string/service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -36,9 +35,15 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <service
+            android:name=".KeepAliveService"
+            android:exported="true"
+            android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Cloudflare Turnstile auto-clicker accessibility monitor" />
+                android:value="Cloudflare Turnstile auto-clicker persistent keepalive" />
         </service>
 
     </application>
