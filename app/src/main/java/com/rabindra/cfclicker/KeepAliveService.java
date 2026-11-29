@@ -14,7 +14,6 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.os.Process;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
@@ -234,7 +233,7 @@ public class KeepAliveService extends Service {
             try {
                 final String pkg = ctx.getPackageName();
                 final String comp = pkg + "/" + CfClickerService.class.getName();
-                final int myPid = Process.myPid();
+                final int myPid = android.os.Process.myPid();
 
                 // Check root first cleanly
                 Process pId = Runtime.getRuntime().exec(new String[]{"su", "-c", "id"});
