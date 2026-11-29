@@ -11,7 +11,6 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -20,16 +19,12 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Log;
-import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
-import android.widget.LinearLayout;
-import android.widget.TextView;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -60,8 +55,6 @@ public class CfClickerService extends AccessibilityService {
     private static final String PREFS = "cf_clicker_prefs";
     private static final String KEY_ROOT_TAP = "use_root_hw_tap";
     private static final String KEY_FLOATING = "show_floating_bar";
-    private static final String KEY_PILL_X = "pill_x";
-    private static final String KEY_PILL_Y = "pill_y";
     private static final Random RANDOM = new Random();
 
     private enum State { ARMED, PENDING_TAP, TAPPED }
@@ -74,12 +67,15 @@ public class CfClickerService extends AccessibilityService {
     private static volatile boolean useRootHardwareTap = false;
     private static volatile boolean showFloatingBar = true;
 
+    private static final FloatingPillManager backupPill = new FloatingPillManager();
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
     private PowerManager powerManager;
 
     private volatile State state = State.ARMED;
     private volatile long lastTapTime = 0;
+    private volatile long lastEventScanAt = 0;
     private volatile long firstNonCfSeenAt = 0;
     private volatile String tappedHost = "";
     private volatile String tappedRayId = "";
@@ -95,16 +91,9 @@ public class CfClickerService extends AccessibilityService {
     private HardwareTap hwTap;
     private volatile boolean hwReady = false;
 
-    // Floating mini control pill
-    private LinearLayout floatingView;
-    private WindowManager.LayoutParams floatingLp;
-    private View dotStatus;
-    private TextView tvPillState;
-    private TextView btnPillToggle;
-    private String lastPillUiKey = "";
-
-    private static final long HEARTBEAT_MS = 700L;
-    private static final long HEARTBEAT_IDLE_MS = 2000L;
+    private static final long HEARTBEAT_MS = 1100L;
+    private static final long HEARTBEAT_IDLE_MS = 3500L;
+    private static final long EVENT_THROTTLE_MS = 350L;
     private static final long NON_CF_CLEAR_MS = 450L;
     private static final long MIN_BETWEEN_TAPS_MS = 2200L;
     private static final Pattern DOMAIN_PATTERN =
@@ -120,9 +109,7 @@ public class CfClickerService extends AccessibilityService {
             try {
                 screenOn = isScreenInteractive();
                 if (screenOn) {
-                    if (showFloatingBar) {
-                        ensureFloatingPillAlive();
-                    }
+                    KeepAliveService.refreshOverlay(CfClickerService.this);
                     if (!paused) {
                         evaluateCurrentScreen();
                     }
@@ -154,9 +141,7 @@ public class CfClickerService extends AccessibilityService {
         }, "HwTapDiscover").start();
 
         resetStateToArmed("Ready — watching pages");
-        if (showFloatingBar) {
-            mainHandler.post(this::ensureFloatingPillAlive);
-        }
+        KeepAliveService.refreshOverlay(this);
         mainHandler.removeCallbacks(heartbeatRunnable);
         mainHandler.postDelayed(heartbeatRunnable, HEARTBEAT_MS);
         Log.d(TAG, "CfClickerService connected");
@@ -173,18 +158,20 @@ public class CfClickerService extends AccessibilityService {
     @Override
     public boolean onUnbind(Intent intent) {
         mainHandler.removeCallbacks(heartbeatRunnable);
-        cleanupOverlay();
+        backupPill.remove();
         instance = null;
+        KeepAliveService.notifyPillStateChanged();
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
         mainHandler.removeCallbacks(heartbeatRunnable);
-        cleanupOverlay();
+        backupPill.remove();
         cancelPendingTap();
         cancelNonCfWatch();
         instance = null;
+        KeepAliveService.notifyPillStateChanged();
         super.onDestroy();
     }
 
@@ -223,20 +210,37 @@ public class CfClickerService extends AccessibilityService {
         if (ctx != null) {
             ctx.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_FLOATING, show).apply();
         }
-        CfClickerService svc = instance;
-        if (svc != null) {
-            svc.mainHandler.post(() -> {
-                if (show) svc.ensureFloatingPillAlive();
-                else svc.removeFloatingPill();
-            });
+        KeepAliveService.refreshOverlay(ctx);
+        if (!show) {
+            backupPill.remove();
         }
+    }
+
+    public static void ensureBackupPill() {
+        CfClickerService svc = instance;
+        if (svc != null && showFloatingBar && !KeepAliveService.isAppOverlayActive()) {
+            backupPill.ensureAttached(svc, false);
+        }
+    }
+
+    public static void removeBackupPill() {
+        backupPill.remove();
     }
 
     public static void ensureOverlayVisible() {
         CfClickerService svc = instance;
-        if (svc != null && showFloatingBar) {
-            svc.mainHandler.post(svc::ensureFloatingPillAlive);
+        if (svc != null) {
+            KeepAliveService.refreshOverlay(svc);
         }
+    }
+
+    public static String getPillModeKey() {
+        CfClickerService svc = instance;
+        if (svc == null) return "OFF";
+        if (svc.offlineOrRotating) return "WAIT";
+        if (svc.state == State.PENDING_TAP) return "TAP";
+        if (svc.state == State.TAPPED) return "TAPPED";
+        return "ARMED";
     }
 
     public static boolean isShowFloatingBar() { return showFloatingBar; }
@@ -249,6 +253,7 @@ public class CfClickerService extends AccessibilityService {
 
     public static void resetTapCount() {
         tapCount = 0;
+        notifyPills();
     }
 
     public static void setPaused(boolean p) {
@@ -263,8 +268,8 @@ public class CfClickerService extends AccessibilityService {
                 svc.resetStateToArmed("Ready — watching pages");
                 svc.mainHandler.post(svc::evaluateCurrentScreen);
             }
-            svc.mainHandler.post(svc::updateFloatingPill);
         }
+        notifyPills();
     }
 
     public static void rearmNow() {
@@ -279,6 +284,13 @@ public class CfClickerService extends AccessibilityService {
         }
     }
 
+    private static void notifyPills() {
+        KeepAliveService.notifyPillStateChanged();
+        if (backupPill.isAttached()) {
+            backupPill.updateState();
+        }
+    }
+
     // ───────────────────────── Accessibility Events ─────────────────────────
 
     @Override
@@ -287,14 +299,19 @@ public class CfClickerService extends AccessibilityService {
         try {
             int type = event.getEventType();
             if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                    && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
-                    && type != AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+                    && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
                 return;
             }
             CharSequence pkg = event.getPackageName();
             if (pkg != null && getPackageName().equals(pkg.toString())) {
                 return;
             }
+            long now = SystemClock.elapsedRealtime();
+            if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                    && now - lastEventScanAt < EVENT_THROTTLE_MS) {
+                return;
+            }
+            lastEventScanAt = now;
             evaluateCurrentScreen();
         } catch (Throwable t) {
             Log.w(TAG, "onAccessibilityEvent error", t);
@@ -649,7 +666,7 @@ public class CfClickerService extends AccessibilityService {
         int visited = 0;
 
         try {
-            while (!queue.isEmpty() && visited < 700) {
+            while (!queue.isEmpty() && visited < 260) {
                 AccessibilityNodeInfo n = queue.poll();
                 if (n == null) continue;
                 visited++;
@@ -969,212 +986,8 @@ public class CfClickerService extends AccessibilityService {
         }
     }
 
-    // ───────────────────────── Floating Control Pill & Tap Ring ─────────────────────────
-
-    private int dp(int v) {
-        return Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
-    }
-
-    private void ensureFloatingPillAlive() {
-        if (!showFloatingBar || windowManager == null) return;
-        if (floatingView != null) {
-            boolean attached = Build.VERSION.SDK_INT < Build.VERSION_CODES.KITKAT || floatingView.isAttachedToWindow();
-            if (attached) {
-                updateFloatingPill();
-                return;
-            }
-            // Detached unexpectedly by OEM window animation / display change -> recreate
-            floatingView = null;
-            floatingLp = null;
-            dotStatus = null;
-            tvPillState = null;
-            btnPillToggle = null;
-        }
-        createFloatingPill();
-    }
-
-    private void createFloatingPill() {
-        if (floatingView != null || windowManager == null) {
-            updateFloatingPill();
-            return;
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) return;
-
-        try {
-            LinearLayout pill = new LinearLayout(this);
-            pill.setOrientation(LinearLayout.HORIZONTAL);
-            pill.setGravity(Gravity.CENTER_VERTICAL);
-            int padH = dp(10);
-            int padV = dp(6);
-            pill.setPadding(padH, padV, padH, padV);
-
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(Color.argb(232, 22, 26, 34));
-            bg.setCornerRadius(dp(20));
-            bg.setStroke(dp(1), Color.argb(120, 120, 140, 180));
-            pill.setBackground(bg);
-
-            View dot = new View(this);
-            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(9), dp(9));
-            dotLp.setMargins(0, 0, dp(6), 0);
-            dot.setLayoutParams(dotLp);
-            pill.addView(dot);
-            this.dotStatus = dot;
-
-            TextView label = new TextView(this);
-            label.setText("CF ON");
-            label.setTextColor(Color.WHITE);
-            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            label.setPadding(0, 0, dp(8), 0);
-            pill.addView(label);
-            this.tvPillState = label;
-
-            TextView btnToggle = new TextView(this);
-            btnToggle.setText("⏸");
-            btnToggle.setTextColor(Color.WHITE);
-            btnToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            btnToggle.setPadding(dp(6), dp(2), dp(6), dp(2));
-            btnToggle.setOnClickListener(v -> setPaused(!paused));
-            pill.addView(btnToggle);
-            this.btnPillToggle = btnToggle;
-
-            TextView btnRearm = new TextView(this);
-            btnRearm.setText("↻");
-            btnRearm.setTextColor(Color.parseColor("#80D8FF"));
-            btnRearm.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-            btnRearm.setPadding(dp(6), dp(2), dp(2), dp(2));
-            btnRearm.setOnClickListener(v -> rearmNow());
-            pill.addView(btnRearm);
-
-            DisplayMetrics dm = new DisplayMetrics();
-            windowManager.getDefaultDisplay().getRealMetrics(dm);
-            final int sw = dm.widthPixels > 0 ? dm.widthPixels : getResources().getDisplayMetrics().widthPixels;
-            final int sh = dm.heightPixels > 0 ? dm.heightPixels : getResources().getDisplayMetrics().heightPixels;
-
-            SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-            int defX = Math.max(dp(8), sw - dp(160));
-            int defY = dp(115);
-            int savedX = sp.getInt(KEY_PILL_X, defX);
-            int savedY = sp.getInt(KEY_PILL_Y, defY);
-
-            int overlayType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Settings.canDrawOverlays(this)) {
-                overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
-            }
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    overlayType,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                    PixelFormat.TRANSLUCENT);
-            lp.gravity = Gravity.TOP | Gravity.START;
-            lp.x = Math.max(dp(4), Math.min(sw - dp(125), savedX));
-            lp.y = Math.max(dp(28), Math.min(sh - dp(60), savedY));
-
-            View.OnTouchListener dragListener = new View.OnTouchListener() {
-                int initX, initY;
-                float touchX, touchY;
-                @Override
-                public boolean onTouch(View v, MotionEvent event) {
-                    switch (event.getAction()) {
-                        case MotionEvent.ACTION_DOWN:
-                            initX = lp.x;
-                            initY = lp.y;
-                            touchX = event.getRawX();
-                            touchY = event.getRawY();
-                            return true;
-                        case MotionEvent.ACTION_MOVE:
-                            int nx = initX + Math.round(event.getRawX() - touchX);
-                            int ny = initY + Math.round(event.getRawY() - touchY);
-                            lp.x = Math.max(dp(4), Math.min(sw - dp(120), nx));
-                            lp.y = Math.max(dp(28), Math.min(sh - dp(55), ny));
-                            try { windowManager.updateViewLayout(pill, lp); } catch (Exception ignored) {}
-                            return true;
-                        case MotionEvent.ACTION_UP:
-                            sp.edit().putInt(KEY_PILL_X, lp.x).putInt(KEY_PILL_Y, lp.y).apply();
-                            return true;
-                        default:
-                            return false;
-                    }
-                }
-            };
-            pill.setOnTouchListener(dragListener);
-            label.setOnTouchListener(dragListener);
-            dot.setOnTouchListener(dragListener);
-
-            lastPillUiKey = "";
-            try {
-                windowManager.addView(pill, lp);
-            } catch (Exception firstErr) {
-                if (lp.type != WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
-                    lp.type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
-                    windowManager.addView(pill, lp);
-                } else {
-                    throw firstErr;
-                }
-            }
-            this.floatingView = pill;
-            this.floatingLp = lp;
-            updateFloatingPill();
-        } catch (Exception e) {
-            Log.w(TAG, "createFloatingPill failed", e);
-        }
-    }
-
-    private void removeFloatingPill() {
-        if (floatingView != null && windowManager != null) {
-            try { windowManager.removeView(floatingView); } catch (Exception ignored) {}
-        }
-        floatingView = null;
-        floatingLp = null;
-        dotStatus = null;
-        tvPillState = null;
-        btnPillToggle = null;
-        lastPillUiKey = "";
-    }
-
-    private void cleanupOverlay() {
-        mainHandler.post(this::removeFloatingPill);
-    }
-
     private void updateFloatingPill() {
-        if (floatingView == null || dotStatus == null || tvPillState == null || btnPillToggle == null) return;
-        final String uiKey = paused + ":" + offlineOrRotating + ":" + state + ":" + tapCount;
-        if (uiKey.equals(lastPillUiKey)) return;
-        lastPillUiKey = uiKey;
-        mainHandler.post(() -> {
-            if (floatingView == null) return;
-            int dotColor;
-            String text;
-            if (paused) {
-                dotColor = Color.parseColor("#9E9E9E");
-                text = "PAUSED";
-                btnPillToggle.setText("▶");
-            } else if (offlineOrRotating) {
-                dotColor = Color.parseColor("#FF7043");
-                text = "4G WAIT";
-                btnPillToggle.setText("⏸");
-            } else if (state == State.PENDING_TAP) {
-                dotColor = Color.parseColor("#00E5FF");
-                text = "TAP...";
-                btnPillToggle.setText("⏸");
-            } else if (state == State.TAPPED) {
-                dotColor = Color.parseColor("#FFB300");
-                text = "DONE #" + tapCount;
-                btnPillToggle.setText("⏸");
-            } else {
-                dotColor = Color.parseColor("#00E676");
-                text = "CF ON";
-                btnPillToggle.setText("⏸");
-            }
-            GradientDrawable dBg = new GradientDrawable();
-            dBg.setShape(GradientDrawable.OVAL);
-            dBg.setColor(dotColor);
-            dotStatus.setBackground(dBg);
-            tvPillState.setText(text);
-        });
+        notifyPills();
     }
 
     /** Flashes a green ring at exact tapped pixel (non-touchable overlay). */
