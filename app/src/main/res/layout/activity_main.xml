@@ -20,16 +20,16 @@
             android:textColor="#FFFFFF"
             android:textSize="25sp"
             android:textStyle="bold"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="10dp"
             android:layout_marginBottom="4dp"/>
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Smart Turnstile Page Detector · 1 Tap Per Page"
+            android:text="Smart Turnstile Auto-Tap · Continuous KeepAlive"
             android:textColor="#888888"
             android:textSize="12sp"
-            android:layout_marginBottom="24dp"/>
+            android:layout_marginBottom="20dp"/>
 
         <!-- Status Card -->
         <LinearLayout
@@ -39,7 +39,7 @@
             android:background="#1E1E1E"
             android:padding="18dp"
             android:orientation="vertical"
-            android:layout_marginBottom="16dp">
+            android:layout_marginBottom="14dp">
 
             <TextView
                 android:id="@+id/tv_service_status"
@@ -49,6 +49,15 @@
                 android:textColor="#FF5252"
                 android:textSize="16sp"
                 android:textStyle="bold"
+                android:layout_marginBottom="5dp"/>
+
+            <TextView
+                android:id="@+id/tv_keepalive_status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="KeepAlive: Starting..."
+                android:textColor="#A5D6A7"
+                android:textSize="12sp"
                 android:layout_marginBottom="6dp"/>
 
             <TextView
@@ -58,7 +67,7 @@
                 android:text="State: Disconnected"
                 android:textColor="#80D8FF"
                 android:textSize="13sp"
-                android:layout_marginBottom="8dp"/>
+                android:layout_marginBottom="6dp"/>
 
             <TextView
                 android:id="@+id/tv_last_action"
@@ -87,6 +96,17 @@
             android:textColor="#FFFFFF"
             android:textSize="15sp"
             android:backgroundTint="#1565C0"
+            android:layout_marginBottom="10dp"/>
+
+        <!-- Battery Unrestricted Button -->
+        <Button
+            android:id="@+id/btn_battery"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:text="Allow Unrestricted Battery (Important)"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:backgroundTint="#4A148C"
             android:layout_marginBottom="12dp"/>
 
         <!-- Pause & Re-arm Row -->
@@ -94,7 +114,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
-            android:layout_marginBottom="16dp">
+            android:layout_marginBottom="14dp">
 
             <Button
                 android:id="@+id/btn_pause"
@@ -126,7 +146,7 @@
             android:background="#1E1E1E"
             android:padding="16dp"
             android:orientation="vertical"
-            android:layout_marginBottom="16dp">
+            android:layout_marginBottom="14dp">
 
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/sw_floating"
@@ -156,25 +176,42 @@
                 android:layout_marginTop="4dp"/>
         </LinearLayout>
 
-        <!-- Reset Count Button -->
-        <Button
-            android:id="@+id/btn_reset"
+        <!-- Reset & Stop Row -->
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="44dp"
-            android:text="Reset Tap Count"
-            android:textColor="#AAAAAA"
-            android:textSize="13sp"
-            android:backgroundTint="#2A2A2A"/>
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
 
-        <!-- Instructions -->
+            <Button
+                android:id="@+id/btn_reset"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:text="Reset Count"
+                android:textColor="#AAAAAA"
+                android:textSize="12sp"
+                android:backgroundTint="#2A2A2A"
+                android:layout_marginEnd="6dp"/>
+
+            <Button
+                android:id="@+id/btn_stop_all"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:text="Stop KeepAlive"
+                android:textColor="#FFCDD2"
+                android:textSize="12sp"
+                android:backgroundTint="#4A1A1A"
+                android:layout_marginStart="6dp"/>
+        </LinearLayout>
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="1. Enable 'CF Auto Clicker' in Accessibility\n2. Open Chrome / any browser or app\n3. When CF verification page opens, it taps the box ONCE\n4. Stops clicking on that page until a new page loads"
-            android:textColor="#777777"
-            android:textSize="12sp"
-            android:lineSpacingExtra="4dp"
-            android:layout_marginTop="20dp"
+            android:text="Root Watchdog keeps Service &amp; Floating Pill alive even across Airplane ON/OFF &amp; heavy RAM usage"
+            android:textColor="#666666"
+            android:textSize="11sp"
+            android:layout_marginTop="16dp"
             android:gravity="center"/>
 
     </LinearLayout>
